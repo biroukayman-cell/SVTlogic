@@ -915,4 +915,7 @@
     <string name="auth_mfa_resend_btn">Renvoyer le code SMS</string>
     <string name="auth_mfa_required_fallback">Une validation en deux étapes (2FA) est requise pour ce compte.</string>
     <string name="auth_mfa_unsupported_factor">Ce facteur de vérification n\'est pas pris en charge sur cet appareil.</string>
+    <string name="auth_mfa_sms_disabled">L\'envoi du SMS 2FA est bloqué ou désactivé sur Firebase Console (projet gen-lang-client-0300039938 → Authentication → Sign-in method → Téléphone / SMS region policy). Vous pouvez aussi supprimer le facteur téléphone sur ce compte dans Authentication → Users.</string>
+    <string name="auth_mfa_invalid_code">Code de vérification incorrect. Vérifiez les 6 chiffres et réessayez.</string>
+    <string name="auth_mfa_session_expired">Le code ou la session 2FA a expiré. Renvoyez un nouveau code ou reconnectez-vous.</string>
 </resources>

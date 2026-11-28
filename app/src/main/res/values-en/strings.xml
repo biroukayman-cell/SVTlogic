@@ -915,4 +915,7 @@
     <string name="auth_mfa_resend_btn">Resend SMS code</string>
     <string name="auth_mfa_required_fallback">A second-factor challenge (2FA) is required to sign into this account.</string>
     <string name="auth_mfa_unsupported_factor">This verification factor is not supported on this device.</string>
+    <string name="auth_mfa_sms_disabled">SMS 2FA delivery is disabled or blocked in Firebase Console (project gen-lang-client-0300039938 → Authentication → Sign-in method → Phone / SMS region policy). You can also remove the enrolled phone factor from this user in Authentication → Users.</string>
+    <string name="auth_mfa_invalid_code">Incorrect verification code. Check the 6 digits and try again.</string>
+    <string name="auth_mfa_session_expired">The 2FA code or session expired. Request a new code or sign in again.</string>
 </resources>

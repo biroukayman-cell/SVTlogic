@@ -194,7 +194,11 @@ fun signOutUser(
     }
 }
 
-internal fun mapFirebaseAuthError(context: Context, e: Exception): String {
+internal fun mapFirebaseAuthError(
+    context: Context,
+    e: Exception,
+    isMfaChallenge: Boolean = false
+): String {
     if (e is FirebaseAuthMultiFactorException) {
         return context.getString(R.string.auth_mfa_required_fallback)
     }
@@ -206,6 +210,9 @@ internal fun mapFirebaseAuthError(context: Context, e: Exception): String {
     }
     if (e is FirebaseAuthInvalidUserException || e is FirebaseAuthInvalidCredentialsException) {
         val code = (e as? FirebaseAuthException)?.errorCode.orEmpty()
+        if (isMfaChallenge || code == "ERROR_INVALID_VERIFICATION_CODE") {
+            return context.getString(R.string.auth_mfa_invalid_code)
+        }
         if (code == "ERROR_INVALID_EMAIL") {
             return context.getString(R.string.auth_error_email_invalid)
         }
@@ -219,6 +226,22 @@ internal fun mapFirebaseAuthError(context: Context, e: Exception): String {
         }
     }
     val errorCode = (e as? FirebaseAuthException)?.errorCode.orEmpty()
+    if (isMfaChallenge && (
+            errorCode == "ERROR_INVALID_VERIFICATION_CODE" ||
+                rawMsg.contains("INVALID_CODE", ignoreCase = true) ||
+                rawMsg.contains("INVALID_VERIFICATION_CODE", ignoreCase = true)
+            )
+    ) {
+        return context.getString(R.string.auth_mfa_invalid_code)
+    }
+    if (isMfaChallenge && (
+            errorCode == "ERROR_SESSION_EXPIRED" ||
+                rawMsg.contains("SESSION_EXPIRED", ignoreCase = true) ||
+                rawMsg.contains("CODE_EXPIRED", ignoreCase = true)
+            )
+    ) {
+        return context.getString(R.string.auth_mfa_session_expired)
+    }
     if (errorCode == "ERROR_TOO_MANY_REQUESTS" ||
         errorCode == "ERROR_QUOTA_EXCEEDED" ||
         rawMsg.contains("TOO_MANY_ATTEMPTS", ignoreCase = true) ||
@@ -242,9 +265,15 @@ internal fun mapFirebaseAuthError(context: Context, e: Exception): String {
     if (errorCode == "ERROR_OPERATION_NOT_ALLOWED" ||
         errorCode == "CONFIGURATION_NOT_FOUND" ||
         rawMsg.contains("OPERATION_NOT_ALLOWED", ignoreCase = true) ||
-        rawMsg.contains("PASSWORD_LOGIN_DISABLED", ignoreCase = true)
+        rawMsg.contains("CONFIGURATION_NOT_FOUND", ignoreCase = true) ||
+        rawMsg.contains("PASSWORD_LOGIN_DISABLED", ignoreCase = true) ||
+        rawMsg.contains("SMS unable to be sent", ignoreCase = true)
     ) {
-        return context.getString(R.string.auth_error_email_disabled)
+        return if (isMfaChallenge) {
+            context.getString(R.string.auth_mfa_sms_disabled)
+        } else {
+            context.getString(R.string.auth_error_email_disabled)
+        }
     }
     return rawMsg.ifBlank { context.getString(R.string.auth_error_generic) }
 }
@@ -3581,14 +3610,16 @@ private fun MultiFactorChallengeDialog(
                             onResolved()
                         } catch (e: Exception) {
                             isVerifying = false
-                            errorMsg = mapFirebaseAuthError(context, e)
+                            Log.e("Auth", "MFA auto-verification failed", e)
+                            errorMsg = mapFirebaseAuthError(context, e, isMfaChallenge = true)
                         }
                     }
                 }
 
                 override fun onVerificationFailed(e: FirebaseException) {
                     isSendingSms = false
-                    errorMsg = mapFirebaseAuthError(context, e)
+                    Log.e("Auth", "MFA SMS challenge failed", e)
+                    errorMsg = mapFirebaseAuthError(context, e, isMfaChallenge = true)
                 }
 
                 override fun onCodeSent(
@@ -3777,7 +3808,8 @@ private fun MultiFactorChallengeDialog(
                             onResolved()
                         } catch (e: Exception) {
                             isVerifying = false
-                            errorMsg = mapFirebaseAuthError(context, e)
+                            Log.e("Auth", "MFA manual resolution failed", e)
+                            errorMsg = mapFirebaseAuthError(context, e, isMfaChallenge = true)
                         }
                     }
                 },
