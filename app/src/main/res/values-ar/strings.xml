@@ -918,4 +918,5 @@
     <string name="auth_mfa_sms_disabled">إرسال رسالة 2FA النصية معطل أو محظور في Firebase Console (المشروع gen-lang-client-0300039938 → Authentication → Sign-in method → Phone / SMS region policy). يمكنك أيضاً إزالة عامل الهاتف من هذا الحساب في Authentication → Users.</string>
     <string name="auth_mfa_invalid_code">رمز التحقق غير صحيح. تأكد من الأرقام الستة وأعد المحاولة.</string>
     <string name="auth_mfa_session_expired">انتهت صلاحية رمز التحقق أو جلسة 2FA. اطلب رمزاً جديداً أو أعد تسجيل الدخول.</string>
+    <string name="profile_permission_denied_diagnostic">رفض خادم Cloud Firestore الوصول إلى ملفك الشخصي رغم سماح القواعد به: تحقق من إعدادات App Check الخاصة بـ Cloud Firestore في Firebase Console (المشروع gen-lang-client-0300039938) وتأكد من عدم حظر الجهاز، ثم أعد المحاولة.</string>
 </resources>

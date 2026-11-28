@@ -111,7 +111,7 @@ class SvtRepository(private val db: FirebaseFirestore) {
             val isTransient = code == FirebaseFirestoreException.Code.UNAVAILABLE ||
                 code == FirebaseFirestoreException.Code.DEADLINE_EXCEEDED ||
                 code == FirebaseFirestoreException.Code.ABORTED ||
-                (code == FirebaseFirestoreException.Code.PERMISSION_DENIED && attempt < 1L)
+                (code == FirebaseFirestoreException.Code.PERMISSION_DENIED && attempt < 2L)
             if (isTransient && attempt < 3L) {
                 delay(650L * (attempt + 1L))
                 true

@@ -918,4 +918,5 @@
     <string name="auth_mfa_sms_disabled">SMS 2FA delivery is disabled or blocked in Firebase Console (project gen-lang-client-0300039938 → Authentication → Sign-in method → Phone / SMS region policy). You can also remove the enrolled phone factor from this user in Authentication → Users.</string>
     <string name="auth_mfa_invalid_code">Incorrect verification code. Check the 6 digits and try again.</string>
     <string name="auth_mfa_session_expired">The 2FA code or session expired. Request a new code or sign in again.</string>
+    <string name="profile_permission_denied_diagnostic">Access denied by Cloud Firestore. Your own profile is allowed by rules, so check Firebase Console (project gen-lang-client-0300039938 → App Check → Cloud Firestore) to see if App Check enforcement or reCAPTCHA is blocking this device, then retry.</string>
 </resources>

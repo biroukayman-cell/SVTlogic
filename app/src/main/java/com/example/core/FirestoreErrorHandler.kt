@@ -68,7 +68,8 @@ fun isAppCheckError(error: Throwable?): Boolean {
 fun userFriendlyFirestoreErrorMessage(
     context: Context,
     error: Throwable,
-    fallback: String
+    fallback: String,
+    isSelfProfileRead: Boolean = false
 ): String {
     if (isQuotaExceededError(error)) {
         return context.getString(R.string.quota_exceeded_error)
@@ -78,7 +79,10 @@ fun userFriendlyFirestoreErrorMessage(
         return context.getString(R.string.auth_error_app_check)
     }
     if (isPermissionDeniedError(error)) {
-        return context.getString(R.string.permission_denied_error)
+        return context.getString(
+            if (isSelfProfileRead) R.string.profile_permission_denied_diagnostic
+            else R.string.permission_denied_error
+        )
     }
     return error.localizedMessage?.takeIf { it.isNotBlank() } ?: fallback
 }

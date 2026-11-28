@@ -19,6 +19,8 @@ import com.example.core.SvtBackgroundNotificationWorker
 import com.example.core.SvtLabLogic
 import com.example.core.TeacherAnalyticsLogic
 import com.example.core.appCheckDiagnosticTag
+import com.example.core.catchPreservingLast
+import com.example.core.isAppCheckError
 import com.example.core.isPermissionDeniedError
 import com.example.core.isQuotaExceededError
 import com.example.core.userFriendlyFirestoreErrorMessage
@@ -54,6 +56,8 @@ import com.example.data.repository.SvtRepository
 import com.example.data.svt.SvtDomain
 import com.example.ui.screens.mapFirebaseAuthError
 import com.google.firebase.Firebase
+import com.google.firebase.FirebaseApp
+import com.google.firebase.appcheck.FirebaseAppCheck
 import com.google.firebase.auth.EmailAuthProvider
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.FirebaseAuthException
@@ -66,6 +70,7 @@ import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -139,8 +144,10 @@ class SvtMainViewModel(
     val isSyncingOffline: StateFlow<Boolean> = _isSyncingOffline.asStateFlow()
 
     private val _optimisticProfile = MutableStateFlow<UserProfile?>(null)
+    private val _lastKnownProfile = MutableStateFlow<UserProfile?>(null)
     private val _optimisticAvatarUrl = MutableStateFlow<String?>(null)
     private val _optimisticEnrollment = MutableStateFlow<Enrollment?>(null)
+    private val _lastKnownEnrollment = MutableStateFlow<Enrollment?>(null)
     private val _isSettingUpProfile = MutableStateFlow(false)
     val isSettingUpProfile: StateFlow<Boolean> = _isSettingUpProfile.asStateFlow()
 
@@ -223,8 +230,30 @@ class SvtMainViewModel(
                                 .filterIsInstance<FirebaseFirestoreException>()
                                 .firstOrNull()
                             if (fsErr == null && error is CancellationException) throw error
-                            Log.w(TAG, "Profile stream error", fsErr ?: error)
-                            emit(Result.failure(fsErr ?: error))
+                            var reportedError: Throwable = fsErr ?: error
+                            if (isPermissionDeniedError(reportedError) &&
+                                !isQuotaExceededError(reportedError) &&
+                                !isAppCheckError(reportedError) &&
+                                runCatching { FirebaseApp.getApps(context).isNotEmpty() }.getOrDefault(false)
+                            ) {
+                                val tokenCheckError = try {
+                                    withTimeoutOrNull(3500L) {
+                                        FirebaseAppCheck.getInstance().getAppCheckToken(false).await()
+                                    }
+                                    null
+                                } catch (t: CancellationException) {
+                                    throw t
+                                } catch (t: Throwable) {
+                                    t
+                                }
+                                if (tokenCheckError != null &&
+                                    (isAppCheckError(tokenCheckError) || isQuotaExceededError(tokenCheckError))
+                                ) {
+                                    reportedError = tokenCheckError
+                                }
+                            }
+                            Log.w(TAG, "Profile stream error", reportedError)
+                            emit(Result.failure(reportedError))
                         }
                 }
             },
@@ -235,6 +264,11 @@ class SvtMainViewModel(
         if (!active) return@combine ProfileGateState.Loading
         remoteResult.fold(
             onSuccess = { remote ->
+                if (remote != null) {
+                    _lastKnownProfile.value = remote
+                } else if (optimistic == null) {
+                    _lastKnownProfile.value = null
+                }
                 val base = remote ?: optimistic
                 val withTerms = if (base != null && optimistic?.acceptedTerms == true && !base.acceptedTerms) {
                     base.copy(acceptedTerms = true)
@@ -255,17 +289,25 @@ class SvtMainViewModel(
                 else ProfileGateState.Ready(resolved)
             },
             onFailure = { err ->
-                if (optimistic != null) {
+                val cachedFallback = optimistic ?: _lastKnownProfile.value
+                if (cachedFallback != null) {
+                    _streamSyncError.value = userFriendlyFirestoreErrorMessage(
+                        context,
+                        err,
+                        err.message ?: context.getString(R.string.permission_denied_error),
+                        isSelfProfileRead = true
+                    )
                     val withAvatar = if (!optimisticAvatar.isNullOrBlank()) {
-                        optimistic.copy(avatarUrl = optimisticAvatar)
-                    } else optimistic
+                        cachedFallback.copy(avatarUrl = optimisticAvatar)
+                    } else cachedFallback
                     ProfileGateState.Ready(withAvatar)
                 } else {
                     ProfileGateState.Error(
                         userFriendlyFirestoreErrorMessage(
                             context,
                             err,
-                            err.message ?: "Error loading profile"
+                            err.message ?: "Error loading profile",
+                            isSelfProfileRead = true
                         )
                     )
                 }
@@ -299,74 +341,75 @@ class SvtMainViewModel(
     ) { active, role, isVerifiedAdmin ->
         active && role == "teacher" && isVerifiedAdmin
     }.distinctUntilChanged().flatMapLatest { eligible ->
-        if (eligible) repository.observeAllTeachers().catch { emit(emptyList()) }
+        if (eligible) repository.observeAllTeachers()
+            .catchPreservingLast(isNonCancellableFirestoreError = { it is FirebaseFirestoreException }) {}
         else flowOf(emptyList())
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STREAM_STOP_TIMEOUT_MS), emptyList())
 
     // Teacher streams (strictly gated on active session + approved teacher or verified admin)
     val teacherClasses: StateFlow<List<SvtClass>> = canTeacherAccessFlow.flatMapLatest { eligible ->
         if (eligible) repository.observeTeacherClasses(currentUserId)
-            .catch { reportStreamError(it); emit(emptyList()) }
+            .catchPreservingLast(isNonCancellableFirestoreError = { it is FirebaseFirestoreException }) { reportStreamError(it) }
         else flowOf(emptyList())
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STREAM_STOP_TIMEOUT_MS), emptyList())
 
     val teacherEnrollments: StateFlow<List<Enrollment>> = canTeacherAccessFlow.flatMapLatest { eligible ->
         if (eligible) repository.observeTeacherEnrollments(currentUserId)
-            .catch { reportStreamError(it); emit(emptyList()) }
+            .catchPreservingLast(isNonCancellableFirestoreError = { it is FirebaseFirestoreException }) { reportStreamError(it) }
         else flowOf(emptyList())
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STREAM_STOP_TIMEOUT_MS), emptyList())
 
     val teacherQuizzes: StateFlow<List<Quiz>> = canTeacherAccessFlow.flatMapLatest { eligible ->
         if (eligible) repository.observeTeacherQuizzes(currentUserId)
-            .catch { reportStreamError(it); emit(emptyList()) }
+            .catchPreservingLast(isNonCancellableFirestoreError = { it is FirebaseFirestoreException }) { reportStreamError(it) }
         else flowOf(emptyList())
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STREAM_STOP_TIMEOUT_MS), emptyList())
 
     val teacherAttempts: StateFlow<List<QuizAttempt>> = canTeacherAccessFlow.flatMapLatest { eligible ->
         if (eligible) repository.observeTeacherAttempts(currentUserId)
-            .catch { reportStreamError(it); emit(emptyList()) }
+            .catchPreservingLast(isNonCancellableFirestoreError = { it is FirebaseFirestoreException }) { reportStreamError(it) }
         else flowOf(emptyList())
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STREAM_STOP_TIMEOUT_MS), emptyList())
 
     val teacherResources: StateFlow<List<CourseResource>> = canTeacherAccessFlow.flatMapLatest { eligible ->
         if (eligible) repository.observeTeacherResources(currentUserId)
-            .catch { reportStreamError(it); emit(emptyList()) }
+            .catchPreservingLast(isNonCancellableFirestoreError = { it is FirebaseFirestoreException }) { reportStreamError(it) }
         else flowOf(emptyList())
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STREAM_STOP_TIMEOUT_MS), emptyList())
 
     val teacherVideoTracking: StateFlow<List<VideoTracking>> = canTeacherAccessFlow.flatMapLatest { eligible ->
         if (eligible) repository.observeTeacherVideoTracking(currentUserId)
-            .catch { reportStreamError(it); emit(emptyList()) }
+            .catchPreservingLast(isNonCancellableFirestoreError = { it is FirebaseFirestoreException }) { reportStreamError(it) }
         else flowOf(emptyList())
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STREAM_STOP_TIMEOUT_MS), emptyList())
 
     val teacherAnnouncements: StateFlow<List<Announcement>> = canTeacherAccessFlow.flatMapLatest { eligible ->
         if (eligible) repository.observeTeacherAnnouncements(currentUserId)
-            .catch { reportStreamError(it); emit(emptyList()) }
+            .catchPreservingLast(isNonCancellableFirestoreError = { it is FirebaseFirestoreException }) { reportStreamError(it) }
         else flowOf(emptyList())
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STREAM_STOP_TIMEOUT_MS), emptyList())
 
     val teacherMessages: StateFlow<List<PrivateMessage>> = canTeacherAccessFlow.flatMapLatest { eligible ->
         if (eligible) repository.observeTeacherMessages(currentUserId)
-            .catch { reportStreamError(it); emit(emptyList()) }
+            .catchPreservingLast(isNonCancellableFirestoreError = { it is FirebaseFirestoreException }) { reportStreamError(it) }
         else flowOf(emptyList())
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STREAM_STOP_TIMEOUT_MS), emptyList())
 
     val teacherRoster: StateFlow<List<RosterStudent>> = canTeacherAccessFlow.flatMapLatest { eligible ->
         if (eligible) repository.observeTeacherRoster(currentUserId)
-            .catch { reportStreamError(it); emit(emptyList()) }
+            .catchPreservingLast(isNonCancellableFirestoreError = { it is FirebaseFirestoreException }) { reportStreamError(it) }
         else flowOf(emptyList())
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STREAM_STOP_TIMEOUT_MS), emptyList())
 
     val teacherEstablishments: StateFlow<List<Establishment>> = canTeacherAccessFlow.flatMapLatest { eligible ->
         if (eligible) repository.observeTeacherEstablishments(currentUserId)
-            .catch { reportStreamError(it); emit(emptyList()) }
+            .catchPreservingLast(isNonCancellableFirestoreError = { it is FirebaseFirestoreException }) { reportStreamError(it) }
         else flowOf(emptyList())
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STREAM_STOP_TIMEOUT_MS), emptyList())
 
     val teacherCustomGlossary: StateFlow<List<CustomGlossaryEntry>> = canTeacherAccessFlow.flatMapLatest { eligible ->
         if (eligible) repository.observeTeacherGlossaryEntries(currentUserId)
-            .catch { reportStreamError(it); emit(emptyList()) }
+            .catchPreservingLast(isNonCancellableFirestoreError = { it is FirebaseFirestoreException }) { reportStreamError(it) }
         else flowOf(emptyList())
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STREAM_STOP_TIMEOUT_MS), emptyList())
 
@@ -381,30 +424,36 @@ class SvtMainViewModel(
             ((state as? ProfileGateState.Ready)?.profile?.role != "teacher")
     }.distinctUntilChanged().flatMapLatest { eligible ->
         if (eligible) repository.observeStudentRoster(currentUserId)
-            .catch { emit(null) }
+            .catchPreservingLast(isNonCancellableFirestoreError = { it is FirebaseFirestoreException }) {}
         else flowOf(null)
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STREAM_STOP_TIMEOUT_MS), null)
 
     val studentEnrollment: StateFlow<Enrollment?> = combine(
         combine(
-            isSessionActiveFlow,
-            roleFlow
-        ) { active, role -> active && role == "student" }
-            .distinctUntilChanged()
+            combine(
+                isSessionActiveFlow,
+                roleFlow
+            ) { active, role -> active && role == "student" }.distinctUntilChanged(),
+            _streamRetryTrigger
+        ) { eligible, _ -> eligible }
             .flatMapLatest { eligible ->
                 if (eligible) repository.observeStudentEnrollment(currentUserId)
                     .onEach { remote ->
+                        _lastKnownEnrollment.value = remote
                         if (remote != null) {
                             _optimisticEnrollment.value = null
                         }
                     }
-                    .catch { emit(null) }
+                    .catchPreservingLast(isNonCancellableFirestoreError = { it is FirebaseFirestoreException }) {
+                        reportStreamError(it)
+                    }
                 else flowOf(null)
             },
         isSessionActiveFlow,
-        _optimisticEnrollment
-    ) { remote, active, optimistic ->
-        if (!active) null else (remote ?: optimistic)
+        _optimisticEnrollment,
+        _lastKnownEnrollment
+    ) { remote, active, optimistic, lastKnown ->
+        if (!active) null else (remote ?: optimistic ?: lastKnown)
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STREAM_STOP_TIMEOUT_MS), null)
 
     private val approvedClassId = combine(
@@ -418,7 +467,8 @@ class SvtMainViewModel(
 
     val studentClass: StateFlow<SvtClass?> = combine(approvedClassId, _streamRetryTrigger) { classId, _ -> classId }
         .flatMapLatest { classId ->
-            if (classId != null) repository.observeClassById(classId).catch { reportStreamError(it); emit(null) }
+            if (classId != null) repository.observeClassById(classId)
+                .catchPreservingLast(isNonCancellableFirestoreError = { it is FirebaseFirestoreException }) { reportStreamError(it) }
             else flowOf(null)
         }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STREAM_STOP_TIMEOUT_MS), null)
 
@@ -431,7 +481,8 @@ class SvtMainViewModel(
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STREAM_STOP_TIMEOUT_MS), SvtDomain.entries.toSet())
 
     private val remoteStudentQuizzes: StateFlow<List<Quiz>> = approvedClassId.flatMapLatest { classId ->
-        if (classId != null) repository.observeStudentQuizzes(classId).catch { emit(emptyList()) }
+        if (classId != null) repository.observeStudentQuizzes(classId)
+            .catchPreservingLast(isNonCancellableFirestoreError = { it is FirebaseFirestoreException }) { reportStreamError(it) }
         else flowOf(emptyList())
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STREAM_STOP_TIMEOUT_MS), emptyList())
 
@@ -450,7 +501,8 @@ class SvtMainViewModel(
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STREAM_STOP_TIMEOUT_MS), emptyList())
 
     private val remoteStudentAttempts: StateFlow<List<QuizAttempt>> = isApprovedStudent.flatMapLatest { approved ->
-        if (approved) repository.observeStudentAttempts(currentUserId).catch { emit(emptyList()) }
+        if (approved) repository.observeStudentAttempts(currentUserId)
+            .catchPreservingLast(isNonCancellableFirestoreError = { it is FirebaseFirestoreException }) {}
         else flowOf(emptyList())
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STREAM_STOP_TIMEOUT_MS), emptyList())
 
@@ -466,7 +518,8 @@ class SvtMainViewModel(
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STREAM_STOP_TIMEOUT_MS), emptyList())
 
     private val remoteStudentResources: StateFlow<List<CourseResource>> = approvedClassId.flatMapLatest { classId ->
-        if (classId != null) repository.observeStudentResources(classId).catch { emit(emptyList()) }
+        if (classId != null) repository.observeStudentResources(classId)
+            .catchPreservingLast(isNonCancellableFirestoreError = { it is FirebaseFirestoreException }) {}
         else flowOf(emptyList())
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STREAM_STOP_TIMEOUT_MS), emptyList())
 
@@ -485,7 +538,8 @@ class SvtMainViewModel(
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STREAM_STOP_TIMEOUT_MS), emptyList())
 
     private val remoteStudentVideoTracking: StateFlow<List<VideoTracking>> = isApprovedStudent.flatMapLatest { approved ->
-        if (approved) repository.observeStudentVideoTracking(currentUserId).catch { emit(emptyList()) }
+        if (approved) repository.observeStudentVideoTracking(currentUserId)
+            .catchPreservingLast(isNonCancellableFirestoreError = { it is FirebaseFirestoreException }) {}
         else flowOf(emptyList())
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STREAM_STOP_TIMEOUT_MS), emptyList())
 
@@ -513,17 +567,20 @@ class SvtMainViewModel(
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STREAM_STOP_TIMEOUT_MS), emptyList())
 
     val studentAnnouncements: StateFlow<List<Announcement>> = approvedClassId.flatMapLatest { classId ->
-        if (classId != null) repository.observeStudentAnnouncements(classId).catch { emit(emptyList()) }
+        if (classId != null) repository.observeStudentAnnouncements(classId)
+            .catchPreservingLast(isNonCancellableFirestoreError = { it is FirebaseFirestoreException }) {}
         else flowOf(emptyList())
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STREAM_STOP_TIMEOUT_MS), emptyList())
 
     val studentMessages: StateFlow<List<PrivateMessage>> = isApprovedStudent.flatMapLatest { approved ->
-        if (approved) repository.observeStudentMessages(currentUserId).catch { emit(emptyList()) }
+        if (approved) repository.observeStudentMessages(currentUserId)
+            .catchPreservingLast(isNonCancellableFirestoreError = { it is FirebaseFirestoreException }) {}
         else flowOf(emptyList())
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STREAM_STOP_TIMEOUT_MS), emptyList())
 
     val studentCustomGlossary: StateFlow<List<CustomGlossaryEntry>> = isApprovedStudent.flatMapLatest { approved ->
-        if (approved) repository.observeStudentGlossaryEntries(currentUserId).catch { emit(emptyList()) }
+        if (approved) repository.observeStudentGlossaryEntries(currentUserId)
+            .catchPreservingLast(isNonCancellableFirestoreError = { it is FirebaseFirestoreException }) {}
         else flowOf(emptyList())
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STREAM_STOP_TIMEOUT_MS), emptyList())
 
@@ -534,7 +591,7 @@ class SvtMainViewModel(
         active && role == "student"
     }.distinctUntilChanged().flatMapLatest { eligible ->
         if (eligible) repository.observeStudentNotifications(currentUserId)
-            .catch { emit(emptyList()) }
+            .catchPreservingLast(isNonCancellableFirestoreError = { it is FirebaseFirestoreException }) {}
         else flowOf(emptyList())
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STREAM_STOP_TIMEOUT_MS), emptyList())
 
@@ -547,8 +604,10 @@ class SvtMainViewModel(
     }.distinctUntilChanged().flatMapLatest { (active, teacherOk, classId) ->
         when {
             !active -> flowOf(emptyList())
-            teacherOk -> repository.observeTeacherAppUpdates(currentUserId).catch { emit(emptyList()) }
-            classId != null -> repository.observeClassAppUpdates(classId).catch { emit(emptyList()) }
+            teacherOk -> repository.observeTeacherAppUpdates(currentUserId)
+                .catchPreservingLast(isNonCancellableFirestoreError = { it is FirebaseFirestoreException }) {}
+            classId != null -> repository.observeClassAppUpdates(classId)
+                .catchPreservingLast(isNonCancellableFirestoreError = { it is FirebaseFirestoreException }) {}
             else -> flowOf(emptyList())
         }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STREAM_STOP_TIMEOUT_MS), emptyList())
@@ -615,12 +674,16 @@ class SvtMainViewModel(
     override fun onCleared() {
         super.onCleared()
         _sessionEnded.value = true
+        _lastKnownProfile.value = null
+        _lastKnownEnrollment.value = null
         labSearchJob?.cancel()
         connectivityObserver.stop()
     }
 
     fun endSession() {
         _sessionEnded.value = true
+        _lastKnownProfile.value = null
+        _lastKnownEnrollment.value = null
         labSearchJob?.cancel()
         labSearchJob = null
     }
