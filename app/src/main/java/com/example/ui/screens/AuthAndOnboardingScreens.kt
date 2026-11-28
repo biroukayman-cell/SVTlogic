@@ -148,11 +148,22 @@ import com.example.data.model.RosterStudent
 import com.example.data.model.UserProfile
 import com.example.ui.components.LanguageSwitcherRow
 import com.google.firebase.Firebase
+import com.google.firebase.FirebaseException
 import com.google.firebase.auth.FirebaseAuthException
 import com.google.firebase.auth.FirebaseAuthInvalidCredentialsException
 import com.google.firebase.auth.FirebaseAuthInvalidUserException
+import com.google.firebase.auth.FirebaseAuthMultiFactorException
 import com.google.firebase.auth.FirebaseAuthUserCollisionException
 import com.google.firebase.auth.FirebaseAuthWeakPasswordException
+import com.google.firebase.auth.MultiFactorInfo
+import com.google.firebase.auth.MultiFactorResolver
+import com.google.firebase.auth.PhoneAuthCredential
+import com.google.firebase.auth.PhoneAuthOptions
+import com.google.firebase.auth.PhoneAuthProvider
+import com.google.firebase.auth.PhoneMultiFactorGenerator
+import com.google.firebase.auth.PhoneMultiFactorInfo
+import com.google.firebase.auth.TotpMultiFactorGenerator
+import com.google.firebase.auth.TotpMultiFactorInfo
 import com.google.firebase.auth.auth
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -165,6 +176,7 @@ import java.util.Locale
 import java.util.TimeZone
 import java.util.UUID
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 fun signOutUser(
     context: Context,
@@ -183,6 +195,9 @@ fun signOutUser(
 }
 
 internal fun mapFirebaseAuthError(context: Context, e: Exception): String {
+    if (e is FirebaseAuthMultiFactorException) {
+        return context.getString(R.string.auth_mfa_required_fallback)
+    }
     if (e is FirebaseAuthUserCollisionException) {
         return context.getString(R.string.auth_error_email_in_use)
     }
@@ -274,6 +289,7 @@ fun AuthScreen(
     var passwordVisible by remember { mutableStateOf(false) }
     var isLoading by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
+    var pendingMfaChallenge by remember { mutableStateOf<PendingMfaChallenge?>(null) }
     var showStudentForgotDialog by rememberSaveable { mutableStateOf(false) }
     var showTeacherForgotDialog by rememberSaveable { mutableStateOf(false) }
 
@@ -328,6 +344,16 @@ fun AuthScreen(
                                 Firebase.auth.signInWithEmailAndPassword(cred.email, cred.password).await()
                                 isLoading = false
                                 onAuthSuccess()
+                            } catch (mfaEx: FirebaseAuthMultiFactorException) {
+                                isLoading = false
+                                errorMessage = null
+                                pendingMfaChallenge = PendingMfaChallenge(
+                                    resolver = mfaEx.resolver,
+                                    onCompleted = {
+                                        isLoading = false
+                                        onAuthSuccess()
+                                    }
+                                )
                             } catch (e: Exception) {
                                 isLoading = false
                                 Log.e("Auth", "Biometric sign-in failed", e)
@@ -682,13 +708,13 @@ fun AuthScreen(
                                     else -> {
                                         errorMessage = null
                                         isLoading = true
+                                        val loginEmail = if (isEmailLogin) {
+                                            trimmedId.lowercase(Locale.US)
+                                        } else {
+                                            AuthSessionDraft.massarToAuthEmail(cleanMassar)
+                                        }
                                         coroutineScope.launch {
                                             try {
-                                                val loginEmail = if (isEmailLogin) {
-                                                    trimmedId.lowercase(Locale.US)
-                                                } else {
-                                                    AuthSessionDraft.massarToAuthEmail(cleanMassar)
-                                                }
                                                 AuthSessionDraft.save(
                                                     context = activityContext,
                                                     role = "student",
@@ -715,6 +741,33 @@ fun AuthScreen(
                                                 }
                                                 isLoading = false
                                                 onAuthSuccess()
+                                            } catch (mfaEx: FirebaseAuthMultiFactorException) {
+                                                isLoading = false
+                                                errorMessage = null
+                                                pendingMfaChallenge = PendingMfaChallenge(
+                                                    resolver = mfaEx.resolver,
+                                                    onCompleted = {
+                                                        val uid = Firebase.auth.currentUser?.uid.orEmpty()
+                                                        if (enableBiometricAfterAuth && uid.isNotBlank()) {
+                                                            val saved = BiometricAuthHelper.saveCredential(
+                                                                activityContext,
+                                                                SavedBiometricCredential(
+                                                                    userId = uid,
+                                                                    role = "student",
+                                                                    displayName = "",
+                                                                    identifierLabel = if (isEmailLogin) loginEmail else cleanMassar,
+                                                                    email = loginEmail,
+                                                                    password = studentPassword
+                                                                )
+                                                            )
+                                                            if (saved) {
+                                                                savedBiometricSummary = BiometricAuthHelper.getSavedSummary(activityContext)
+                                                            }
+                                                        }
+                                                        isLoading = false
+                                                        onAuthSuccess()
+                                                    }
+                                                )
                                             } catch (e: Exception) {
                                                 isLoading = false
                                                 Log.e("Auth", "Student sign-in failed", e)
@@ -959,9 +1012,9 @@ fun AuthScreen(
                                     else -> {
                                         errorMessage = null
                                         isLoading = true
+                                        val synthEmail = AuthSessionDraft.massarToAuthEmail(finalMassar)
                                         coroutineScope.launch {
                                             try {
-                                                val synthEmail = AuthSessionDraft.massarToAuthEmail(finalMassar)
                                                 AuthSessionDraft.save(
                                                     context = activityContext,
                                                     role = "student",
@@ -998,6 +1051,33 @@ fun AuthScreen(
                                                 }
                                                 isLoading = false
                                                 onAuthSuccess()
+                                            } catch (mfaEx: FirebaseAuthMultiFactorException) {
+                                                isLoading = false
+                                                errorMessage = null
+                                                pendingMfaChallenge = PendingMfaChallenge(
+                                                    resolver = mfaEx.resolver,
+                                                    onCompleted = {
+                                                        val uid = Firebase.auth.currentUser?.uid.orEmpty()
+                                                        if (enableBiometricAfterAuth && uid.isNotBlank()) {
+                                                            val saved = BiometricAuthHelper.saveCredential(
+                                                                activityContext,
+                                                                SavedBiometricCredential(
+                                                                    userId = uid,
+                                                                    role = "student",
+                                                                    displayName = cleanName,
+                                                                    identifierLabel = finalMassar,
+                                                                    email = synthEmail,
+                                                                    password = qrPassword
+                                                                )
+                                                            )
+                                                            if (saved) {
+                                                                savedBiometricSummary = BiometricAuthHelper.getSavedSummary(activityContext)
+                                                            }
+                                                        }
+                                                        isLoading = false
+                                                        onAuthSuccess()
+                                                    }
+                                                )
                                             } catch (e: Exception) {
                                                 isLoading = false
                                                 Log.e("Auth", "Direct QR registration failed", e)
@@ -1259,6 +1339,33 @@ fun AuthScreen(
                                                 }
                                                 isLoading = false
                                                 onAuthSuccess()
+                                            } catch (mfaEx: FirebaseAuthMultiFactorException) {
+                                                isLoading = false
+                                                errorMessage = null
+                                                pendingMfaChallenge = PendingMfaChallenge(
+                                                    resolver = mfaEx.resolver,
+                                                    onCompleted = {
+                                                        val uid = Firebase.auth.currentUser?.uid.orEmpty()
+                                                        if (enableBiometricAfterAuth && uid.isNotBlank()) {
+                                                            val saved = BiometricAuthHelper.saveCredential(
+                                                                activityContext,
+                                                                SavedBiometricCredential(
+                                                                    userId = uid,
+                                                                    role = "teacher",
+                                                                    displayName = "",
+                                                                    identifierLabel = cleanEmail,
+                                                                    email = cleanEmail,
+                                                                    password = teacherPassword
+                                                                )
+                                                            )
+                                                            if (saved) {
+                                                                savedBiometricSummary = BiometricAuthHelper.getSavedSummary(activityContext)
+                                                            }
+                                                        }
+                                                        isLoading = false
+                                                        onAuthSuccess()
+                                                    }
+                                                )
                                             } catch (e: Exception) {
                                                 isLoading = false
                                                 Log.e("Auth", "Teacher email auth failed", e)
@@ -1390,6 +1497,17 @@ fun AuthScreen(
         TeacherForgotPasswordDialog(
             initialEmail = teacherEmail,
             onDismiss = { showTeacherForgotDialog = false }
+        )
+    }
+
+    pendingMfaChallenge?.let { challenge ->
+        MultiFactorChallengeDialog(
+            activityContext = activityContext,
+            challenge = challenge,
+            onDismiss = { pendingMfaChallenge = null },
+            onResolved = {
+                pendingMfaChallenge = null
+            }
         )
     }
 }
@@ -3415,6 +3533,284 @@ fun ProfileLoadErrorScreen(
         }
     }
 }
+
+private data class PendingMfaChallenge(
+    val resolver: MultiFactorResolver,
+    val onCompleted: suspend () -> Unit
+)
+
+@Composable
+private fun MultiFactorChallengeDialog(
+    activityContext: Context,
+    challenge: PendingMfaChallenge,
+    onDismiss: () -> Unit,
+    onResolved: () -> Unit
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val hints = remember(challenge.resolver) { challenge.resolver.hints }
+    var selectedFactorIndex by remember(challenge.resolver) { mutableStateOf(0) }
+    val selectedHint: MultiFactorInfo? = hints.getOrNull(selectedFactorIndex) ?: hints.firstOrNull()
+
+    var verificationCode by remember(challenge.resolver, selectedFactorIndex) { mutableStateOf("") }
+    var verificationId by remember(challenge.resolver, selectedFactorIndex) { mutableStateOf<String?>(null) }
+    var resendToken by remember(challenge.resolver, selectedFactorIndex) {
+        mutableStateOf<PhoneAuthProvider.ForceResendingToken?>(null)
+    }
+    var isSendingSms by remember(challenge.resolver, selectedFactorIndex) { mutableStateOf(false) }
+    var isVerifying by remember(challenge.resolver) { mutableStateOf(false) }
+    var errorMsg by remember(challenge.resolver, selectedFactorIndex) { mutableStateOf<String?>(null) }
+
+    val sendSmsChallenge: (PhoneMultiFactorInfo, PhoneAuthProvider.ForceResendingToken?) -> Unit = { phoneHint, token ->
+        val hostActivity = context.findFragmentActivity() ?: activityContext.findFragmentActivity()
+        if (hostActivity == null) {
+            errorMsg = context.getString(R.string.auth_error_generic)
+        } else {
+            errorMsg = null
+            isSendingSms = true
+            val callbacks = object : PhoneAuthProvider.OnVerificationStateChangedCallbacks() {
+                override fun onVerificationCompleted(credential: PhoneAuthCredential) {
+                    isSendingSms = false
+                    isVerifying = true
+                    scope.launch {
+                        try {
+                            val assertion = PhoneMultiFactorGenerator.getAssertion(credential)
+                            challenge.resolver.resolveSignIn(assertion).await()
+                            isVerifying = false
+                            challenge.onCompleted()
+                            onResolved()
+                        } catch (e: Exception) {
+                            isVerifying = false
+                            errorMsg = mapFirebaseAuthError(context, e)
+                        }
+                    }
+                }
+
+                override fun onVerificationFailed(e: FirebaseException) {
+                    isSendingSms = false
+                    errorMsg = mapFirebaseAuthError(context, e)
+                }
+
+                override fun onCodeSent(
+                    sentVerificationId: String,
+                    forceResendingToken: PhoneAuthProvider.ForceResendingToken
+                ) {
+                    isSendingSms = false
+                    verificationId = sentVerificationId
+                    resendToken = forceResendingToken
+                }
+            }
+            val optionsBuilder = PhoneAuthOptions.newBuilder(challenge.resolver.firebaseAuth)
+                .setMultiFactorHint(phoneHint)
+                .setMultiFactorSession(challenge.resolver.session)
+                .setTimeout(60L, TimeUnit.SECONDS)
+                .setActivity(hostActivity)
+                .setCallbacks(callbacks)
+            if (token != null) {
+                optionsBuilder.setForceResendingToken(token)
+            }
+            PhoneAuthProvider.verifyPhoneNumber(optionsBuilder.build())
+        }
+    }
+
+    LaunchedEffect(selectedHint) {
+        if (selectedHint is PhoneMultiFactorInfo && verificationId == null && !isSendingSms) {
+            sendSmsChallenge(selectedHint, null)
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = { if (!isVerifying) onDismiss() },
+        title = { Text(stringResource(id = R.string.auth_mfa_dialog_title)) },
+        text = {
+            com.example.ui.components.SecureDialogWindowEffect()
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                if (hints.size > 1) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        hints.forEachIndexed { index, hint ->
+                            val label = when (hint) {
+                                is PhoneMultiFactorInfo -> hint.phoneNumber
+                                is TotpMultiFactorInfo -> hint.displayName?.takeIf { it.isNotBlank() }
+                                    ?: stringResource(id = R.string.auth_mfa_totp_default_label)
+                                else -> hint.displayName ?: "#${index + 1}"
+                            }
+                            FilterChip(
+                                selected = selectedFactorIndex == index,
+                                onClick = { selectedFactorIndex = index },
+                                label = { Text(label, maxLines = 1) },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+                }
+
+                when (selectedHint) {
+                    is PhoneMultiFactorInfo -> {
+                        Text(
+                            text = stringResource(id = R.string.auth_mfa_sms_desc, selectedHint.phoneNumber),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        if (isSendingSms) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp
+                                )
+                                Text(
+                                    text = stringResource(id = R.string.auth_mfa_sending_sms),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                        } else if (!verificationId.isNullOrBlank()) {
+                            Text(
+                                text = stringResource(id = R.string.auth_mfa_sms_sent, selectedHint.phoneNumber),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    }
+
+                    is TotpMultiFactorInfo -> {
+                        val factorLabel = selectedHint.displayName?.takeIf { it.isNotBlank() }
+                            ?: stringResource(id = R.string.auth_mfa_totp_default_label)
+                        Text(
+                            text = stringResource(id = R.string.auth_mfa_totp_desc, factorLabel),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+
+                    else -> {
+                        Text(
+                            text = stringResource(id = R.string.auth_mfa_unsupported_factor),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                }
+
+                if (selectedHint is PhoneMultiFactorInfo || selectedHint is TotpMultiFactorInfo) {
+                    OutlinedTextField(
+                        value = verificationCode,
+                        onValueChange = { input ->
+                            verificationCode = input.filter { it.isDigit() }.take(8)
+                        },
+                        label = { Text(stringResource(id = R.string.auth_mfa_code_label)) },
+                        leadingIcon = { Icon(Icons.Filled.Lock, contentDescription = null) },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("mfa_code_input")
+                    )
+
+                    if (selectedHint is PhoneMultiFactorInfo) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End
+                        ) {
+                            TextButton(
+                                onClick = { sendSmsChallenge(selectedHint, resendToken) },
+                                enabled = !isSendingSms && !isVerifying,
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("mfa_resend_button")
+                            ) {
+                                Text(stringResource(id = R.string.auth_mfa_resend_btn))
+                            }
+                        }
+                    }
+                }
+
+                if (!errorMsg.isNullOrBlank()) {
+                    Text(
+                        text = errorMsg!!,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    val cleanCode = verificationCode.trim()
+                    if (cleanCode.length < 6) {
+                        errorMsg = context.getString(R.string.auth_mfa_code_required)
+                        return@Button
+                    }
+                    errorMsg = null
+                    isVerifying = true
+                    scope.launch {
+                        try {
+                            val assertion = when (selectedHint) {
+                                is PhoneMultiFactorInfo -> {
+                                    val verId = verificationId.orEmpty()
+                                    if (verId.isBlank()) {
+                                        isVerifying = false
+                                        errorMsg = context.getString(R.string.auth_mfa_sending_sms)
+                                        return@launch
+                                    }
+                                    val credential = PhoneAuthProvider.getCredential(verId, cleanCode)
+                                    PhoneMultiFactorGenerator.getAssertion(credential)
+                                }
+                                is TotpMultiFactorInfo -> {
+                                    TotpMultiFactorGenerator.getAssertionForSignIn(selectedHint.uid, cleanCode)
+                                }
+                                else -> {
+                                    isVerifying = false
+                                    errorMsg = context.getString(R.string.auth_mfa_unsupported_factor)
+                                    return@launch
+                                }
+                            }
+                            challenge.resolver.resolveSignIn(assertion).await()
+                            isVerifying = false
+                            challenge.onCompleted()
+                            onResolved()
+                        } catch (e: Exception) {
+                            isVerifying = false
+                            errorMsg = mapFirebaseAuthError(context, e)
+                        }
+                    }
+                },
+                enabled = !isVerifying && (selectedHint is PhoneMultiFactorInfo || selectedHint is TotpMultiFactorInfo),
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("mfa_verify_button")
+            ) {
+                if (isVerifying) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        color = MaterialTheme.colorScheme.onPrimary,
+                        strokeWidth = 2.dp
+                    )
+                } else {
+                    Text(stringResource(id = R.string.auth_mfa_verify_btn))
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = onDismiss,
+                enabled = !isVerifying,
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("mfa_cancel_button")
+            ) {
+                Text(stringResource(id = R.string.cancel))
+            }
+        }
+    )
+}
+
 
 
 

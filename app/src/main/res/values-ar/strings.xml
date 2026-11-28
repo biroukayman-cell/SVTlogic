@@ -903,4 +903,16 @@
     <string name="firestore_sync_warning_banner">توقفت مزامنة Firebase</string>
     <string name="auth_error_app_check">تم رفض التحقق الأمني Firebase App Check. تحقق من اتصال الإنترنت وخدمات Google Play ثم أعد المحاولة. إذا استمر المشكل، راجع إعدادات App Check أو حصة reCAPTCHA في لوحة تحكم Firebase.</string>
     <string name="auth_error_quota_exceeded">عدد محاولات كبير أو تم بلوغ حصة المصادقة مؤقتاً على خادم Firebase. انتظر بضع دقائق ثم أعد المحاولة.</string>
+    <string name="auth_mfa_dialog_title">التحقق بخطوتين (2FA)</string>
+    <string name="auth_mfa_sms_desc">أدخل رمز التحقق المرسل عبر رسالة نصية إلى الرقم %1$s.</string>
+    <string name="auth_mfa_totp_desc">أدخل الرمز المكون من 6 أرقام الظاهر في تطبيق المصادقة (%1$s).</string>
+    <string name="auth_mfa_totp_default_label">تطبيق المصادقة</string>
+    <string name="auth_mfa_code_label">رمز التحقق (6 أرقام)</string>
+    <string name="auth_mfa_code_required">يرجى إدخال رمز التحقق المكون من 6 أرقام.</string>
+    <string name="auth_mfa_sending_sms">جارٍ إرسال رمز التحقق…</string>
+    <string name="auth_mfa_sms_sent">تم إرسال الرمز إلى %1$s.</string>
+    <string name="auth_mfa_verify_btn">تحقق وسجل الدخول</string>
+    <string name="auth_mfa_resend_btn">إعادة إرسال الرمز</string>
+    <string name="auth_mfa_required_fallback">يتطلب هذا الحساب إكمال التحقق بخطوتين (2FA) لتسجيل الدخول.</string>
+    <string name="auth_mfa_unsupported_factor">طريقة التحقق هذه غير مدعومة على هذا الجهاز.</string>
 </resources>

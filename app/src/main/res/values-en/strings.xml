@@ -903,4 +903,16 @@
     <string name="firestore_sync_warning_banner">Firebase synchronization interrupted</string>
     <string name="auth_error_app_check">Firebase App Check security verification was rejected. Check your Internet connection and Google Play Services, then try again. If this persists, check Firebase Console (App Check → Authentication) or project reCAPTCHA quota.</string>
     <string name="auth_error_quota_exceeded">Too many attempts or Firebase authentication quota temporarily reached. Please wait a few minutes and try again.</string>
+    <string name="auth_mfa_dialog_title">Two-Factor Verification (2FA)</string>
+    <string name="auth_mfa_sms_desc">Enter the verification code sent by SMS to %1$s.</string>
+    <string name="auth_mfa_totp_desc">Enter the 6-digit code shown in your authenticator app (%1$s).</string>
+    <string name="auth_mfa_totp_default_label">Authenticator App</string>
+    <string name="auth_mfa_code_label">Verification code (6 digits)</string>
+    <string name="auth_mfa_code_required">Please enter the 6-digit verification code.</string>
+    <string name="auth_mfa_sending_sms">Sending SMS code…</string>
+    <string name="auth_mfa_sms_sent">SMS code sent to %1$s.</string>
+    <string name="auth_mfa_verify_btn">Verify and sign in</string>
+    <string name="auth_mfa_resend_btn">Resend SMS code</string>
+    <string name="auth_mfa_required_fallback">A second-factor challenge (2FA) is required to sign into this account.</string>
+    <string name="auth_mfa_unsupported_factor">This verification factor is not supported on this device.</string>
 </resources>

@@ -903,4 +903,16 @@
     <string name="firestore_sync_warning_banner">Synchronisation Firebase interrompue</string>
     <string name="auth_error_app_check">Vérification de sécurité App Check refusée par Firebase. Vérifiez votre connexion Internet et Google Play Services, puis réessayez. Si le problème persiste, vérifiez dans la console Firebase (App Check → Authentification) ou le quota reCAPTCHA du projet.</string>
     <string name="auth_error_quota_exceeded">Trop de tentatives ou quota d\'authentification temporairement atteint sur le serveur Firebase. Patientez quelques minutes puis réessayez.</string>
+    <string name="auth_mfa_dialog_title">Vérification en deux étapes (2FA)</string>
+    <string name="auth_mfa_sms_desc">Saisissez le code de vérification envoyé par SMS au numéro %1$s.</string>
+    <string name="auth_mfa_totp_desc">Saisissez le code à 6 chiffres affiché dans votre application d\'authentification (%1$s).</string>
+    <string name="auth_mfa_totp_default_label">Application d\'authentification</string>
+    <string name="auth_mfa_code_label">Code de vérification (6 chiffres)</string>
+    <string name="auth_mfa_code_required">Veuillez saisir le code de vérification (6 chiffres).</string>
+    <string name="auth_mfa_sending_sms">Envoi du code SMS en cours…</string>
+    <string name="auth_mfa_sms_sent">Code SMS envoyé vers %1$s.</string>
+    <string name="auth_mfa_verify_btn">Vérifier et se connecter</string>
+    <string name="auth_mfa_resend_btn">Renvoyer le code SMS</string>
+    <string name="auth_mfa_required_fallback">Une validation en deux étapes (2FA) est requise pour ce compte.</string>
+    <string name="auth_mfa_unsupported_factor">Ce facteur de vérification n\'est pas pris en charge sur cet appareil.</string>
 </resources>
