@@ -12,13 +12,13 @@ import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import com.example.R
-import com.google.firebase.Firebase
-import com.google.firebase.FirebaseApp
-import com.google.firebase.auth.auth
-import com.google.firebase.firestore.FirebaseFirestore
-import com.google.firebase.firestore.FirebaseFirestoreException
+import com.example.data.model.Enrollment
+import com.example.data.model.PrivateMessage
+import com.example.data.model.StudentNotification
+import com.example.data.model.UserProfile
+import io.github.jan.supabase.postgrest.from
+import io.github.jan.supabase.postgrest.postgrest
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.tasks.await
 import java.util.concurrent.TimeUnit
 
 class SvtBackgroundNotificationWorker(
@@ -28,41 +28,50 @@ class SvtBackgroundNotificationWorker(
 
     override suspend fun doWork(): Result {
         val context = applicationContext
-        if (FirebaseApp.getApps(context).isEmpty()) {
-            FirebaseApp.initializeApp(context) ?: return Result.success()
+        if (!SupabaseClientProvider.isConfigured) {
+            return Result.success()
         }
-        val user = Firebase.auth.currentUser ?: return Result.success()
-        val uid = user.uid
+        val user = SupabaseClientProvider.currentUserOrNull() ?: return Result.success()
+        val uid = user.id
         if (uid.isBlank()) return Result.success()
 
         return try {
-            val db = FirebaseFirestore.getInstance(context.getString(R.string.firestore_database_id))
-            val userDoc = db.collection("users").document(uid).get().await()
-            if (!userDoc.exists()) return Result.success()
+            val postgrest = SupabaseClientProvider.client.postgrest
+            val userProfile = postgrest.from("users")
+                .select {
+                    filter {
+                        eq("id", uid)
+                    }
+                    limit(1)
+                }
+                .decodeList<UserProfile>()
+                .firstOrNull() ?: return Result.success()
 
-            val role = userDoc.getString("role") ?: return Result.success()
-            val teacherStatus = userDoc.getString("teacherStatus") ?: "approved"
+            val role = userProfile.role
+            val teacherStatus = userProfile.teacherStatus
             val seenStore = SeenBackgroundNotifStore(context, uid)
 
             if (role == "student") {
-                val snap = db.collection("student_notifications")
-                    .whereEqualTo("studentId", uid)
-                    .whereEqualTo("isRead", false)
-                    .limit(WORKER_QUERY_LIMIT)
-                    .get()
-                    .await()
-                val unseen = snap.documents.filter { !seenStore.hasSeen("stu_${it.id}") }
+                val unreadNotifs = postgrest.from("student_notifications")
+                    .select {
+                        filter {
+                            eq("student_id", uid)
+                            eq("is_read", false)
+                        }
+                        limit(WORKER_QUERY_LIMIT)
+                    }
+                    .decodeList<StudentNotification>()
+
+                val unseen = unreadNotifs.filter { !seenStore.hasSeen("stu_${it.id}") }
                 if (unseen.isNotEmpty()) {
-                    unseen.take(3).forEachIndexed { index, doc ->
-                        val title = doc.getString("title").orEmpty()
-                            .ifBlank { context.getString(R.string.app_name) }
-                        val body = doc.getString("body").orEmpty()
-                            .ifBlank { context.getString(R.string.notifications_title) }
+                    unseen.take(3).forEachIndexed { index, notif ->
+                        val title = notif.title.ifBlank { context.getString(R.string.app_name) }
+                        val body = notif.body.ifBlank { context.getString(R.string.notifications_title) }
                         NotificationHelper.showBadgeOrAlertNotification(
                             context = context,
                             title = title,
                             body = body,
-                            notificationId = ("stu_${doc.id}".hashCode() and 0x7FFFFFFF) + index
+                            notificationId = ("stu_${notif.id}".hashCode() and 0x7FFFFFFF) + index
                         )
                     }
                     if (unseen.size > 3) {
@@ -77,22 +86,26 @@ class SvtBackgroundNotificationWorker(
                 }
             } else if (role == "teacher") {
                 val isVerifiedAdmin = user.email?.equals(OWNER_ADMIN_EMAIL, ignoreCase = true) == true &&
-                    user.isEmailVerified
+                    SupabaseClientProvider.isCurrentEmailVerified()
                 if (teacherStatus == "approved" || isVerifiedAdmin) {
-                    val unreadMsgsSnap = db.collection("private_messages")
-                        .whereEqualTo("teacherId", uid)
-                        .whereEqualTo("isRead", false)
-                        .limit(WORKER_QUERY_LIMIT)
-                        .get()
-                        .await()
-                    val unseenStudentMsgs = unreadMsgsSnap.documents.filter { doc ->
-                        doc.getString("senderRole") == "student" && !seenStore.hasSeen("msg_${doc.id}")
+                    val unreadMsgs = postgrest.from("private_messages")
+                        .select {
+                            filter {
+                                eq("teacher_id", uid)
+                                eq("is_read", false)
+                            }
+                            limit(WORKER_QUERY_LIMIT)
+                        }
+                        .decodeList<PrivateMessage>()
+
+                    val unseenStudentMsgs = unreadMsgs.filter { msg ->
+                        msg.senderRole == "student" && !seenStore.hasSeen("msg_${msg.id}")
                     }
                     if (unseenStudentMsgs.isNotEmpty()) {
                         val latest = unseenStudentMsgs.last()
-                        val studentName = latest.getString("studentName").orEmpty().ifBlank { "Élève" }
+                        val studentName = latest.studentName.ifBlank { "Élève" }
                         val summary = if (unseenStudentMsgs.size == 1) {
-                            latest.getString("content").orEmpty()
+                            latest.content
                         } else {
                             context.getString(R.string.bg_notif_teacher_messages_count, unseenStudentMsgs.size)
                         }
@@ -105,13 +118,17 @@ class SvtBackgroundNotificationWorker(
                         seenStore.markSeen(unseenStudentMsgs.map { "msg_${it.id}" })
                     }
 
-                    val pendingEnrollSnap = db.collection("enrollments")
-                        .whereEqualTo("teacherId", uid)
-                        .whereEqualTo("status", "pending")
-                        .limit(WORKER_QUERY_LIMIT)
-                        .get()
-                        .await()
-                    val unseenEnrolls = pendingEnrollSnap.documents.filter { !seenStore.hasSeen("enr_${it.id}") }
+                    val pendingEnrolls = postgrest.from("enrollments")
+                        .select {
+                            filter {
+                                eq("teacher_id", uid)
+                                eq("status", "pending")
+                            }
+                            limit(WORKER_QUERY_LIMIT)
+                        }
+                        .decodeList<Enrollment>()
+
+                    val unseenEnrolls = pendingEnrolls.filter { !seenStore.hasSeen("enr_${it.id}") }
                     if (unseenEnrolls.isNotEmpty()) {
                         NotificationHelper.showBadgeOrAlertNotification(
                             context = context,
@@ -124,13 +141,17 @@ class SvtBackgroundNotificationWorker(
                 }
 
                 if (isVerifiedAdmin) {
-                    val pendingTeachersSnap = db.collection("users")
-                        .whereEqualTo("role", "teacher")
-                        .whereEqualTo("teacherStatus", "pending")
-                        .limit(WORKER_QUERY_LIMIT)
-                        .get()
-                        .await()
-                    val unseenTeachers = pendingTeachersSnap.documents.filter { !seenStore.hasSeen("tch_${it.id}") }
+                    val pendingTeachers = postgrest.from("users")
+                        .select {
+                            filter {
+                                eq("role", "teacher")
+                                eq("status", "pending")
+                            }
+                            limit(WORKER_QUERY_LIMIT)
+                        }
+                        .decodeList<UserProfile>()
+
+                    val unseenTeachers = pendingTeachers.filter { !seenStore.hasSeen("tch_${it.id}") }
                     if (unseenTeachers.isNotEmpty()) {
                         NotificationHelper.showBadgeOrAlertNotification(
                             context = context,
@@ -164,12 +185,6 @@ class SvtBackgroundNotificationWorker(
         internal fun shouldRetryWorkerException(error: Throwable, runAttemptCount: Int): Boolean {
             if (runAttemptCount >= 2) return false
             if (isQuotaExceededError(error)) return false
-            val fsError = generateSequence(error) { it.cause }
-                .filterIsInstance<FirebaseFirestoreException>()
-                .firstOrNull()
-            if (fsError != null) {
-                return shouldRetryWorkerFirestoreCodeName(fsError.code.name, runAttemptCount)
-            }
             return if (isPermissionDeniedError(error)) {
                 false
             } else {

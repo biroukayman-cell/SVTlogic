@@ -1,8 +1,6 @@
 package com.example.core
 
 import android.content.Context
-import com.google.firebase.FirebaseApp
-import com.google.firebase.auth.FirebaseAuth
 import java.security.SecureRandom
 import java.util.Locale
 
@@ -102,18 +100,5 @@ object AuthSessionDraft {
             sb.append(PASS_CHARS[random.nextInt(PASS_CHARS.length)])
         }
         return sb.toString()
-    }
-
-    fun getProvisionerAuth(context: Context): FirebaseAuth {
-        val appName = "bioterre_student_provisioner"
-        val appContext = context.applicationContext
-        val existing = FirebaseApp.getApps(appContext).firstOrNull { it.name == appName }
-        val secondaryApp = existing ?: FirebaseApp.initializeApp(
-            appContext,
-            FirebaseApp.getInstance().options,
-            appName
-        )
-        installAppCheckForSecondaryApp(appContext, secondaryApp)
-        return FirebaseAuth.getInstance(secondaryApp)
     }
 }

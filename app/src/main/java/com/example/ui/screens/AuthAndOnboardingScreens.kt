@@ -142,33 +142,16 @@ import com.example.core.QrScanResult
 import com.example.core.SavedBiometricCredential
 import com.example.core.SavedBiometricSummary
 import com.example.core.findFragmentActivity
+import com.example.core.SupabaseClientProvider
 import com.example.core.resetCachedAppCheckToken
 import com.example.data.model.Enrollment
 import com.example.data.model.RosterStudent
 import com.example.data.model.UserProfile
 import com.example.ui.components.LanguageSwitcherRow
-import com.google.firebase.Firebase
-import com.google.firebase.FirebaseException
-import com.google.firebase.auth.FirebaseAuthException
-import com.google.firebase.auth.FirebaseAuthInvalidCredentialsException
-import com.google.firebase.auth.FirebaseAuthInvalidUserException
-import com.google.firebase.auth.FirebaseAuthMultiFactorException
-import com.google.firebase.auth.FirebaseAuthUserCollisionException
-import com.google.firebase.auth.FirebaseAuthWeakPasswordException
-import com.google.firebase.auth.MultiFactorInfo
-import com.google.firebase.auth.MultiFactorResolver
-import com.google.firebase.auth.PhoneAuthCredential
-import com.google.firebase.auth.PhoneAuthOptions
-import com.google.firebase.auth.PhoneAuthProvider
-import com.google.firebase.auth.PhoneMultiFactorGenerator
-import com.google.firebase.auth.PhoneMultiFactorInfo
-import com.google.firebase.auth.TotpMultiFactorGenerator
-import com.google.firebase.auth.TotpMultiFactorInfo
-import com.google.firebase.auth.auth
+import io.github.jan.supabase.auth.exception.AuthRestException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -176,7 +159,6 @@ import java.util.Locale
 import java.util.TimeZone
 import java.util.UUID
 import java.util.concurrent.Executors
-import java.util.concurrent.TimeUnit
 
 fun signOutUser(
     context: Context,
@@ -189,34 +171,72 @@ fun signOutUser(
             java.io.File(context.filesDir, "exports").deleteRecursively()
             java.io.File(context.cacheDir, "picked_uploads").deleteRecursively()
         }
-        Firebase.auth.signOut()
+        SupabaseClientProvider.signOut()
         onSignOutComplete()
     }
 }
 
+internal fun AuthRestException.normalizedAuthCode(): String =
+    errorCode?.name.orEmpty().lowercase(Locale.US)
+
+internal fun AuthRestException.isInvalidCredentialsError(): Boolean {
+    val code = normalizedAuthCode()
+    val desc = "${errorDescription} ${message.orEmpty()}"
+    return code == "invalidcredentials" ||
+        code == "invalidgrant" ||
+        desc.contains("Invalid login credentials", ignoreCase = true)
+}
+
+internal fun AuthRestException.isUserAlreadyExistsError(): Boolean {
+    val code = normalizedAuthCode()
+    val desc = "${errorDescription} ${message.orEmpty()}"
+    return code == "useralreadyexists" ||
+        desc.contains("already registered", ignoreCase = true) ||
+        desc.contains("already exists", ignoreCase = true)
+}
+
 internal fun mapFirebaseAuthError(
     context: Context,
-    e: Exception,
-    isMfaChallenge: Boolean = false
+    e: Exception
 ): String {
-    if (e is FirebaseAuthMultiFactorException) {
-        return context.getString(R.string.auth_mfa_required_fallback)
-    }
-    if (e is FirebaseAuthUserCollisionException) {
-        return context.getString(R.string.auth_error_email_in_use)
-    }
-    if (e is FirebaseAuthWeakPasswordException) {
-        return context.getString(R.string.auth_error_weak_password)
-    }
-    if (e is FirebaseAuthInvalidUserException || e is FirebaseAuthInvalidCredentialsException) {
-        val code = (e as? FirebaseAuthException)?.errorCode.orEmpty()
-        if (isMfaChallenge || code == "ERROR_INVALID_VERIFICATION_CODE") {
-            return context.getString(R.string.auth_mfa_invalid_code)
+    if (e is AuthRestException) {
+        val code = e.normalizedAuthCode()
+        val desc = "${e.errorDescription} ${e.message.orEmpty()}"
+        return when {
+            e.isUserAlreadyExistsError() -> {
+                context.getString(R.string.auth_error_email_in_use)
+            }
+            code == "weakpassword" ||
+                desc.contains("Password should be at least", ignoreCase = true) -> {
+                context.getString(R.string.auth_error_weak_password)
+            }
+            e.isInvalidCredentialsError() -> {
+                context.getString(R.string.auth_error_invalid_credentials)
+            }
+            code == "emailnotconfirmed" ||
+                desc.contains("Email not confirmed", ignoreCase = true) -> {
+                context.getString(R.string.auth_email_not_confirmed)
+            }
+            code == "validationfailed" ||
+                code == "emailaddressinvalid" ||
+                desc.contains("Unable to validate email address", ignoreCase = true) -> {
+                context.getString(R.string.auth_error_email_invalid)
+            }
+            code == "overrequestratelimit" ||
+                code == "overemailsendratelimit" ||
+                e.statusCode == 429 ||
+                desc.contains("rate limit", ignoreCase = true) ||
+                desc.contains("too many requests", ignoreCase = true) -> {
+                context.getString(R.string.auth_error_quota_exceeded)
+            }
+            code == "signupdisabled" ||
+                code == "emailproviderdisabled" ||
+                desc.contains("Signups not allowed", ignoreCase = true) ||
+                desc.contains("Email logins are disabled", ignoreCase = true) -> {
+                context.getString(R.string.auth_error_email_disabled)
+            }
+            else -> desc.trim().ifBlank { context.getString(R.string.auth_error_generic) }
         }
-        if (code == "ERROR_INVALID_EMAIL") {
-            return context.getString(R.string.auth_error_email_invalid)
-        }
-        return context.getString(R.string.auth_error_invalid_credentials)
     }
     val rawMsg = buildString {
         append(e.localizedMessage ?: e.message.orEmpty())
@@ -225,29 +245,9 @@ internal fun mapFirebaseAuthError(
             append(' ').append(causeMsg)
         }
     }
-    val errorCode = (e as? FirebaseAuthException)?.errorCode.orEmpty()
-    if (isMfaChallenge && (
-            errorCode == "ERROR_INVALID_VERIFICATION_CODE" ||
-                rawMsg.contains("INVALID_CODE", ignoreCase = true) ||
-                rawMsg.contains("INVALID_VERIFICATION_CODE", ignoreCase = true)
-            )
-    ) {
-        return context.getString(R.string.auth_mfa_invalid_code)
-    }
-    if (isMfaChallenge && (
-            errorCode == "ERROR_SESSION_EXPIRED" ||
-                rawMsg.contains("SESSION_EXPIRED", ignoreCase = true) ||
-                rawMsg.contains("CODE_EXPIRED", ignoreCase = true)
-            )
-    ) {
-        return context.getString(R.string.auth_mfa_session_expired)
-    }
-    if (errorCode == "ERROR_TOO_MANY_REQUESTS" ||
-        errorCode == "ERROR_QUOTA_EXCEEDED" ||
-        rawMsg.contains("TOO_MANY_ATTEMPTS", ignoreCase = true) ||
+    if (rawMsg.contains("TOO_MANY_ATTEMPTS", ignoreCase = true) ||
         rawMsg.contains("QUOTA_EXCEEDED", ignoreCase = true) ||
         rawMsg.contains("RESOURCE_EXHAUSTED", ignoreCase = true) ||
-        rawMsg.contains("Quota exceeded", ignoreCase = true) ||
         rawMsg.contains("Too many requests", ignoreCase = true) ||
         rawMsg.contains("rate limit", ignoreCase = true) ||
         rawMsg.contains("429", ignoreCase = true)
@@ -261,19 +261,6 @@ internal fun mapFirebaseAuthError(
     ) {
         resetCachedAppCheckToken(context)
         return context.getString(R.string.auth_error_app_check)
-    }
-    if (errorCode == "ERROR_OPERATION_NOT_ALLOWED" ||
-        errorCode == "CONFIGURATION_NOT_FOUND" ||
-        rawMsg.contains("OPERATION_NOT_ALLOWED", ignoreCase = true) ||
-        rawMsg.contains("CONFIGURATION_NOT_FOUND", ignoreCase = true) ||
-        rawMsg.contains("PASSWORD_LOGIN_DISABLED", ignoreCase = true) ||
-        rawMsg.contains("SMS unable to be sent", ignoreCase = true)
-    ) {
-        return if (isMfaChallenge) {
-            context.getString(R.string.auth_mfa_sms_disabled)
-        } else {
-            context.getString(R.string.auth_error_email_disabled)
-        }
     }
     return rawMsg.ifBlank { context.getString(R.string.auth_error_generic) }
 }
@@ -318,7 +305,6 @@ fun AuthScreen(
     var passwordVisible by remember { mutableStateOf(false) }
     var isLoading by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
-    var pendingMfaChallenge by remember { mutableStateOf<PendingMfaChallenge?>(null) }
     var showStudentForgotDialog by rememberSaveable { mutableStateOf(false) }
     var showTeacherForgotDialog by rememberSaveable { mutableStateOf(false) }
 
@@ -370,23 +356,14 @@ fun AuthScreen(
                                     email = savedEmail,
                                     fullName = cred.displayName
                                 )
-                                Firebase.auth.signInWithEmailAndPassword(cred.email, cred.password).await()
+                                SupabaseClientProvider.signInWithEmail(cred.email, cred.password)
                                 isLoading = false
                                 onAuthSuccess()
-                            } catch (mfaEx: FirebaseAuthMultiFactorException) {
-                                isLoading = false
-                                errorMessage = null
-                                pendingMfaChallenge = PendingMfaChallenge(
-                                    resolver = mfaEx.resolver,
-                                    onCompleted = {
-                                        isLoading = false
-                                        onAuthSuccess()
-                                    }
-                                )
                             } catch (e: Exception) {
                                 isLoading = false
                                 Log.e("Auth", "Biometric sign-in failed", e)
-                                if (e is FirebaseAuthInvalidCredentialsException || e is FirebaseAuthInvalidUserException) {
+                                val isInvalidCred = e is AuthRestException && e.isInvalidCredentialsError()
+                                if (isInvalidCred) {
                                     BiometricAuthHelper.clearSavedCredential(activityContext)
                                     savedBiometricSummary = null
                                     errorMessage = localizedContext.getString(R.string.biometric_credentials_expired)
@@ -458,7 +435,7 @@ fun AuthScreen(
     }
 
     LaunchedEffect(Unit) {
-        if (Firebase.auth.currentUser != null) {
+        if (SupabaseClientProvider.currentUserOrNull() != null) {
             onAuthSuccess()
         }
     }
@@ -750,8 +727,8 @@ fun AuthScreen(
                                                     massarNumber = if (isEmailLogin) "" else cleanMassar,
                                                     email = if (isEmailLogin) loginEmail else ""
                                                 )
-                                                Firebase.auth.signInWithEmailAndPassword(loginEmail, studentPassword).await()
-                                                val uid = Firebase.auth.currentUser?.uid.orEmpty()
+                                                val user = SupabaseClientProvider.signInWithEmail(loginEmail, studentPassword)
+                                                val uid = user?.id.orEmpty()
                                                 if (enableBiometricAfterAuth && uid.isNotBlank()) {
                                                     val saved = BiometricAuthHelper.saveCredential(
                                                         activityContext,
@@ -770,33 +747,6 @@ fun AuthScreen(
                                                 }
                                                 isLoading = false
                                                 onAuthSuccess()
-                                            } catch (mfaEx: FirebaseAuthMultiFactorException) {
-                                                isLoading = false
-                                                errorMessage = null
-                                                pendingMfaChallenge = PendingMfaChallenge(
-                                                    resolver = mfaEx.resolver,
-                                                    onCompleted = {
-                                                        val uid = Firebase.auth.currentUser?.uid.orEmpty()
-                                                        if (enableBiometricAfterAuth && uid.isNotBlank()) {
-                                                            val saved = BiometricAuthHelper.saveCredential(
-                                                                activityContext,
-                                                                SavedBiometricCredential(
-                                                                    userId = uid,
-                                                                    role = "student",
-                                                                    displayName = "",
-                                                                    identifierLabel = if (isEmailLogin) loginEmail else cleanMassar,
-                                                                    email = loginEmail,
-                                                                    password = studentPassword
-                                                                )
-                                                            )
-                                                            if (saved) {
-                                                                savedBiometricSummary = BiometricAuthHelper.getSavedSummary(activityContext)
-                                                            }
-                                                        }
-                                                        isLoading = false
-                                                        onAuthSuccess()
-                                                    }
-                                                )
                                             } catch (e: Exception) {
                                                 isLoading = false
                                                 Log.e("Auth", "Student sign-in failed", e)
@@ -1052,16 +1002,21 @@ fun AuthScreen(
                                                     fullName = cleanName,
                                                     pendingClassQrToken = cleanToken
                                                 )
-                                                try {
-                                                    Firebase.auth.createUserWithEmailAndPassword(synthEmail, qrPassword).await()
-                                                } catch (collision: FirebaseAuthUserCollisionException) {
-                                                    if (enteredMassar.length >= 4) {
-                                                        Firebase.auth.signInWithEmailAndPassword(synthEmail, qrPassword).await()
+                                                val signedUser = try {
+                                                    SupabaseClientProvider.signUpWithEmail(synthEmail, qrPassword, cleanName)
+                                                } catch (collision: AuthRestException) {
+                                                    if (collision.isUserAlreadyExistsError() && enteredMassar.length >= 4) {
+                                                        SupabaseClientProvider.signInWithEmail(synthEmail, qrPassword)
                                                     } else {
                                                         throw collision
                                                     }
                                                 }
-                                                val uid = Firebase.auth.currentUser?.uid.orEmpty()
+                                                if (signedUser == null) {
+                                                    isLoading = false
+                                                    errorMessage = localizedContext.getString(R.string.auth_email_not_confirmed)
+                                                    return@launch
+                                                }
+                                                val uid = signedUser.id
                                                 if (enableBiometricAfterAuth && uid.isNotBlank()) {
                                                     val saved = BiometricAuthHelper.saveCredential(
                                                         activityContext,
@@ -1080,33 +1035,6 @@ fun AuthScreen(
                                                 }
                                                 isLoading = false
                                                 onAuthSuccess()
-                                            } catch (mfaEx: FirebaseAuthMultiFactorException) {
-                                                isLoading = false
-                                                errorMessage = null
-                                                pendingMfaChallenge = PendingMfaChallenge(
-                                                    resolver = mfaEx.resolver,
-                                                    onCompleted = {
-                                                        val uid = Firebase.auth.currentUser?.uid.orEmpty()
-                                                        if (enableBiometricAfterAuth && uid.isNotBlank()) {
-                                                            val saved = BiometricAuthHelper.saveCredential(
-                                                                activityContext,
-                                                                SavedBiometricCredential(
-                                                                    userId = uid,
-                                                                    role = "student",
-                                                                    displayName = cleanName,
-                                                                    identifierLabel = finalMassar,
-                                                                    email = synthEmail,
-                                                                    password = qrPassword
-                                                                )
-                                                            )
-                                                            if (saved) {
-                                                                savedBiometricSummary = BiometricAuthHelper.getSavedSummary(activityContext)
-                                                            }
-                                                        }
-                                                        isLoading = false
-                                                        onAuthSuccess()
-                                                    }
-                                                )
                                             } catch (e: Exception) {
                                                 isLoading = false
                                                 Log.e("Auth", "Direct QR registration failed", e)
@@ -1345,10 +1273,15 @@ fun AuthScreen(
                                                     establishment = cleanEstablishment
                                                 )
                                                 if (isTeacherRegister) {
-                                                    Firebase.auth.createUserWithEmailAndPassword(cleanEmail, teacherPassword).await()
+                                                    val signedUp = SupabaseClientProvider.signUpWithEmail(cleanEmail, teacherPassword, cleanName)
+                                                    if (signedUp == null) {
+                                                        isLoading = false
+                                                        errorMessage = localizedContext.getString(R.string.admin_verification_email_sent)
+                                                        return@launch
+                                                    }
                                                 } else {
-                                                    Firebase.auth.signInWithEmailAndPassword(cleanEmail, teacherPassword).await()
-                                                    val uid = Firebase.auth.currentUser?.uid.orEmpty()
+                                                    val signedUser = SupabaseClientProvider.signInWithEmail(cleanEmail, teacherPassword)
+                                                    val uid = signedUser?.id.orEmpty()
                                                     if (enableBiometricAfterAuth && uid.isNotBlank()) {
                                                         val saved = BiometricAuthHelper.saveCredential(
                                                             activityContext,
@@ -1368,33 +1301,6 @@ fun AuthScreen(
                                                 }
                                                 isLoading = false
                                                 onAuthSuccess()
-                                            } catch (mfaEx: FirebaseAuthMultiFactorException) {
-                                                isLoading = false
-                                                errorMessage = null
-                                                pendingMfaChallenge = PendingMfaChallenge(
-                                                    resolver = mfaEx.resolver,
-                                                    onCompleted = {
-                                                        val uid = Firebase.auth.currentUser?.uid.orEmpty()
-                                                        if (enableBiometricAfterAuth && uid.isNotBlank()) {
-                                                            val saved = BiometricAuthHelper.saveCredential(
-                                                                activityContext,
-                                                                SavedBiometricCredential(
-                                                                    userId = uid,
-                                                                    role = "teacher",
-                                                                    displayName = "",
-                                                                    identifierLabel = cleanEmail,
-                                                                    email = cleanEmail,
-                                                                    password = teacherPassword
-                                                                )
-                                                            )
-                                                            if (saved) {
-                                                                savedBiometricSummary = BiometricAuthHelper.getSavedSummary(activityContext)
-                                                            }
-                                                        }
-                                                        isLoading = false
-                                                        onAuthSuccess()
-                                                    }
-                                                )
                                             } catch (e: Exception) {
                                                 isLoading = false
                                                 Log.e("Auth", "Teacher email auth failed", e)
@@ -1526,17 +1432,6 @@ fun AuthScreen(
         TeacherForgotPasswordDialog(
             initialEmail = teacherEmail,
             onDismiss = { showTeacherForgotDialog = false }
-        )
-    }
-
-    pendingMfaChallenge?.let { challenge ->
-        MultiFactorChallengeDialog(
-            activityContext = activityContext,
-            challenge = challenge,
-            onDismiss = { pendingMfaChallenge = null },
-            onResolved = {
-                pendingMfaChallenge = null
-            }
         )
     }
 }
@@ -3298,7 +3193,7 @@ private fun StudentForgotPasswordDialog(
                     isSending = true
                     scope.launch {
                         try {
-                            Firebase.auth.sendPasswordResetEmail(clean).await()
+                            SupabaseClientProvider.sendPasswordReset(clean)
                             sentToEmail = clean
                             isSending = false
                         } catch (e: Exception) {
@@ -3405,7 +3300,7 @@ private fun TeacherForgotPasswordDialog(
                     isSending = true
                     scope.launch {
                         try {
-                            Firebase.auth.sendPasswordResetEmail(clean).await()
+                            SupabaseClientProvider.sendPasswordReset(clean)
                             sentToEmail = clean
                             isSending = false
                         } catch (e: Exception) {
@@ -3562,287 +3457,3 @@ fun ProfileLoadErrorScreen(
         }
     }
 }
-
-private data class PendingMfaChallenge(
-    val resolver: MultiFactorResolver,
-    val onCompleted: suspend () -> Unit
-)
-
-@Composable
-private fun MultiFactorChallengeDialog(
-    activityContext: Context,
-    challenge: PendingMfaChallenge,
-    onDismiss: () -> Unit,
-    onResolved: () -> Unit
-) {
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    val hints = remember(challenge.resolver) { challenge.resolver.hints }
-    var selectedFactorIndex by remember(challenge.resolver) { mutableStateOf(0) }
-    val selectedHint: MultiFactorInfo? = hints.getOrNull(selectedFactorIndex) ?: hints.firstOrNull()
-
-    var verificationCode by remember(challenge.resolver, selectedFactorIndex) { mutableStateOf("") }
-    var verificationId by remember(challenge.resolver, selectedFactorIndex) { mutableStateOf<String?>(null) }
-    var resendToken by remember(challenge.resolver, selectedFactorIndex) {
-        mutableStateOf<PhoneAuthProvider.ForceResendingToken?>(null)
-    }
-    var isSendingSms by remember(challenge.resolver, selectedFactorIndex) { mutableStateOf(false) }
-    var isVerifying by remember(challenge.resolver) { mutableStateOf(false) }
-    var errorMsg by remember(challenge.resolver, selectedFactorIndex) { mutableStateOf<String?>(null) }
-
-    val sendSmsChallenge: (PhoneMultiFactorInfo, PhoneAuthProvider.ForceResendingToken?) -> Unit = { phoneHint, token ->
-        val hostActivity = context.findFragmentActivity() ?: activityContext.findFragmentActivity()
-        if (hostActivity == null) {
-            errorMsg = context.getString(R.string.auth_error_generic)
-        } else {
-            errorMsg = null
-            isSendingSms = true
-            val callbacks = object : PhoneAuthProvider.OnVerificationStateChangedCallbacks() {
-                override fun onVerificationCompleted(credential: PhoneAuthCredential) {
-                    isSendingSms = false
-                    isVerifying = true
-                    scope.launch {
-                        try {
-                            val assertion = PhoneMultiFactorGenerator.getAssertion(credential)
-                            challenge.resolver.resolveSignIn(assertion).await()
-                            isVerifying = false
-                            challenge.onCompleted()
-                            onResolved()
-                        } catch (e: Exception) {
-                            isVerifying = false
-                            Log.e("Auth", "MFA auto-verification failed", e)
-                            errorMsg = mapFirebaseAuthError(context, e, isMfaChallenge = true)
-                        }
-                    }
-                }
-
-                override fun onVerificationFailed(e: FirebaseException) {
-                    isSendingSms = false
-                    Log.e("Auth", "MFA SMS challenge failed", e)
-                    errorMsg = mapFirebaseAuthError(context, e, isMfaChallenge = true)
-                }
-
-                override fun onCodeSent(
-                    sentVerificationId: String,
-                    forceResendingToken: PhoneAuthProvider.ForceResendingToken
-                ) {
-                    isSendingSms = false
-                    verificationId = sentVerificationId
-                    resendToken = forceResendingToken
-                }
-            }
-            val optionsBuilder = PhoneAuthOptions.newBuilder(challenge.resolver.firebaseAuth)
-                .setMultiFactorHint(phoneHint)
-                .setMultiFactorSession(challenge.resolver.session)
-                .setTimeout(60L, TimeUnit.SECONDS)
-                .setActivity(hostActivity)
-                .setCallbacks(callbacks)
-            if (token != null) {
-                optionsBuilder.setForceResendingToken(token)
-            }
-            PhoneAuthProvider.verifyPhoneNumber(optionsBuilder.build())
-        }
-    }
-
-    LaunchedEffect(selectedHint) {
-        if (selectedHint is PhoneMultiFactorInfo && verificationId == null && !isSendingSms) {
-            sendSmsChallenge(selectedHint, null)
-        }
-    }
-
-    AlertDialog(
-        onDismissRequest = { if (!isVerifying) onDismiss() },
-        title = { Text(stringResource(id = R.string.auth_mfa_dialog_title)) },
-        text = {
-            com.example.ui.components.SecureDialogWindowEffect()
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                if (hints.size > 1) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        hints.forEachIndexed { index, hint ->
-                            val label = when (hint) {
-                                is PhoneMultiFactorInfo -> hint.phoneNumber
-                                is TotpMultiFactorInfo -> hint.displayName?.takeIf { it.isNotBlank() }
-                                    ?: stringResource(id = R.string.auth_mfa_totp_default_label)
-                                else -> hint.displayName ?: "#${index + 1}"
-                            }
-                            FilterChip(
-                                selected = selectedFactorIndex == index,
-                                onClick = { selectedFactorIndex = index },
-                                label = { Text(label, maxLines = 1) },
-                                modifier = Modifier.weight(1f)
-                            )
-                        }
-                    }
-                }
-
-                when (selectedHint) {
-                    is PhoneMultiFactorInfo -> {
-                        Text(
-                            text = stringResource(id = R.string.auth_mfa_sms_desc, selectedHint.phoneNumber),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        if (isSendingSms) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(16.dp),
-                                    strokeWidth = 2.dp
-                                )
-                                Text(
-                                    text = stringResource(id = R.string.auth_mfa_sending_sms),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.primary
-                                )
-                            }
-                        } else if (!verificationId.isNullOrBlank()) {
-                            Text(
-                                text = stringResource(id = R.string.auth_mfa_sms_sent, selectedHint.phoneNumber),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.primary
-                            )
-                        }
-                    }
-
-                    is TotpMultiFactorInfo -> {
-                        val factorLabel = selectedHint.displayName?.takeIf { it.isNotBlank() }
-                            ?: stringResource(id = R.string.auth_mfa_totp_default_label)
-                        Text(
-                            text = stringResource(id = R.string.auth_mfa_totp_desc, factorLabel),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-
-                    else -> {
-                        Text(
-                            text = stringResource(id = R.string.auth_mfa_unsupported_factor),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.error
-                        )
-                    }
-                }
-
-                if (selectedHint is PhoneMultiFactorInfo || selectedHint is TotpMultiFactorInfo) {
-                    OutlinedTextField(
-                        value = verificationCode,
-                        onValueChange = { input ->
-                            verificationCode = input.filter { it.isDigit() }.take(8)
-                        },
-                        label = { Text(stringResource(id = R.string.auth_mfa_code_label)) },
-                        leadingIcon = { Icon(Icons.Filled.Lock, contentDescription = null) },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        singleLine = true,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("mfa_code_input")
-                    )
-
-                    if (selectedHint is PhoneMultiFactorInfo) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.End
-                        ) {
-                            TextButton(
-                                onClick = { sendSmsChallenge(selectedHint, resendToken) },
-                                enabled = !isSendingSms && !isVerifying,
-                                modifier = Modifier
-                                    .heightIn(min = 48.dp)
-                                    .testTag("mfa_resend_button")
-                            ) {
-                                Text(stringResource(id = R.string.auth_mfa_resend_btn))
-                            }
-                        }
-                    }
-                }
-
-                if (!errorMsg.isNullOrBlank()) {
-                    Text(
-                        text = errorMsg!!,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error
-                    )
-                }
-            }
-        },
-        confirmButton = {
-            Button(
-                onClick = {
-                    val cleanCode = verificationCode.trim()
-                    if (cleanCode.length < 6) {
-                        errorMsg = context.getString(R.string.auth_mfa_code_required)
-                        return@Button
-                    }
-                    errorMsg = null
-                    isVerifying = true
-                    scope.launch {
-                        try {
-                            val assertion = when (selectedHint) {
-                                is PhoneMultiFactorInfo -> {
-                                    val verId = verificationId.orEmpty()
-                                    if (verId.isBlank()) {
-                                        isVerifying = false
-                                        errorMsg = context.getString(R.string.auth_mfa_sending_sms)
-                                        return@launch
-                                    }
-                                    val credential = PhoneAuthProvider.getCredential(verId, cleanCode)
-                                    PhoneMultiFactorGenerator.getAssertion(credential)
-                                }
-                                is TotpMultiFactorInfo -> {
-                                    TotpMultiFactorGenerator.getAssertionForSignIn(selectedHint.uid, cleanCode)
-                                }
-                                else -> {
-                                    isVerifying = false
-                                    errorMsg = context.getString(R.string.auth_mfa_unsupported_factor)
-                                    return@launch
-                                }
-                            }
-                            challenge.resolver.resolveSignIn(assertion).await()
-                            isVerifying = false
-                            challenge.onCompleted()
-                            onResolved()
-                        } catch (e: Exception) {
-                            isVerifying = false
-                            Log.e("Auth", "MFA manual resolution failed", e)
-                            errorMsg = mapFirebaseAuthError(context, e, isMfaChallenge = true)
-                        }
-                    }
-                },
-                enabled = !isVerifying && (selectedHint is PhoneMultiFactorInfo || selectedHint is TotpMultiFactorInfo),
-                modifier = Modifier
-                    .heightIn(min = 48.dp)
-                    .testTag("mfa_verify_button")
-            ) {
-                if (isVerifying) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(18.dp),
-                        color = MaterialTheme.colorScheme.onPrimary,
-                        strokeWidth = 2.dp
-                    )
-                } else {
-                    Text(stringResource(id = R.string.auth_mfa_verify_btn))
-                }
-            }
-        },
-        dismissButton = {
-            TextButton(
-                onClick = onDismiss,
-                enabled = !isVerifying,
-                modifier = Modifier
-                    .heightIn(min = 48.dp)
-                    .testTag("mfa_cancel_button")
-            ) {
-                Text(stringResource(id = R.string.cancel))
-            }
-        }
-    )
-}
-
-
-
-

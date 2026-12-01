@@ -296,8 +296,8 @@
     <string name="teacher_mark_downloadable">Allow offline download</string>
     <string name="teacher_downloadable_on">Downloadable</string>
     <string name="teacher_downloadable_off">Online only</string>
-    <string name="firebase_missing_config_title">Firebase configuration missing</string>
-    <string name="firebase_missing_config_body">This APK build does not include google-services.json. Download the APK directly from Google AI Studio or add the GOOGLE_SERVICES_JSON secret in GitHub Actions.</string>
+    <string name="firebase_missing_config_title">Supabase configuration missing</string>
+    <string name="firebase_missing_config_body">This build is missing SUPABASE_URL or SUPABASE_ANON_KEY. Add both values in the Google AI Studio Secrets panel and rebuild.</string>
 
     <!-- Shared resources, AI QCM fallback & App updates -->
     <string name="quiz_ai_error_appcheck">AI generation requires a valid App Check token on this APK (not available on an unsigned/sideloaded build). You can create the quiz manually below.</string>
@@ -893,16 +893,16 @@
     <string name="svt_tool_neuro_state_no_ca">Synaptic / troponin block: missing Ca²⁺ ions</string>
     <string name="svt_tool_neuro_state_no_atp">Muscle fatigue: insufficient ATP for myosin head stroke</string>
 
-    <string name="quota_exceeded_error">Firebase daily server quota reached for now. Please try again later or upgrade your plan.</string>
+    <string name="quota_exceeded_error">Temporary server rate limit reached. Please try again in a moment.</string>
     <string name="quota_exceeded_ai_error">Daily AI request limit reached. Use the offline glossary or try again later.</string>
     <string name="permission_denied_error">Access denied by the server (insufficient permissions). Check your account status or sign in again.</string>
     <string name="profile_load_error_title">Unable to load your profile</string>
-    <string name="profile_load_error_body">Failed to retrieve your profile from Firebase. Check your connection or permissions and try again.</string>
+    <string name="profile_load_error_body">Failed to retrieve your profile from Supabase. Check your connection or permissions and try again.</string>
     <string name="profile_load_retry_btn">Retry</string>
     <string name="retry_action">Retry</string>
-    <string name="firestore_sync_warning_banner">Firebase synchronization interrupted</string>
-    <string name="auth_error_app_check">Firebase App Check security verification was rejected. Check your Internet connection and Google Play Services, then try again. If this persists, check Firebase Console (App Check → Authentication) or project reCAPTCHA quota.</string>
-    <string name="auth_error_quota_exceeded">Too many attempts or Firebase authentication quota temporarily reached. Please wait a few minutes and try again.</string>
+    <string name="firestore_sync_warning_banner">Supabase synchronization interrupted</string>
+    <string name="auth_error_app_check">App Check security verification was rejected. Check your Internet connection and Google Play Services, then try again.</string>
+    <string name="auth_error_quota_exceeded">Too many attempts or temporary authentication limit reached on Supabase. Please wait a few minutes and try again.</string>
     <string name="auth_mfa_dialog_title">Two-Factor Verification (2FA)</string>
     <string name="auth_mfa_sms_desc">Enter the verification code sent by SMS to %1$s.</string>
     <string name="auth_mfa_totp_desc">Enter the 6-digit code shown in your authenticator app (%1$s).</string>
@@ -918,5 +918,6 @@
     <string name="auth_mfa_sms_disabled">SMS 2FA delivery is disabled or blocked in Firebase Console (project gen-lang-client-0300039938 → Authentication → Sign-in method → Phone / SMS region policy). You can also remove the enrolled phone factor from this user in Authentication → Users.</string>
     <string name="auth_mfa_invalid_code">Incorrect verification code. Check the 6 digits and try again.</string>
     <string name="auth_mfa_session_expired">The 2FA code or session expired. Request a new code or sign in again.</string>
-    <string name="profile_permission_denied_diagnostic">Access denied by Cloud Firestore. Your own profile is allowed by rules, so check Firebase Console (project gen-lang-client-0300039938 → App Check → Cloud Firestore) to see if App Check enforcement or reCAPTCHA is blocking this device, then retry.</string>
+    <string name="profile_permission_denied_diagnostic">Access denied by Supabase RLS while loading your profile. Verify that supabase_schema.sql has been executed on your project and sign in again.</string>
+    <string name="auth_email_not_confirmed">Email address not confirmed. Check your inbox or disable "Confirm email" in Supabase Authentication for Massar student accounts.</string>
 </resources>

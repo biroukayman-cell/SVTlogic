@@ -6,8 +6,8 @@ import com.example.data.model.Enrollment
 import com.example.data.model.PrivateMessage
 import com.example.data.model.Quiz
 import com.example.data.model.QuizQuestion
+import com.example.data.model.SvtTimestamp
 import com.example.data.model.UserProfile
-import com.google.firebase.Timestamp
 
 object GuestDemoData {
     const val GUEST_USER_ID = "guest_demo_viewer"
@@ -134,7 +134,7 @@ object GuestDemoData {
             teacherId = "guest_demo_teacher",
             title = "Exemple d'annonce de classe",
             content = "Ceci est un exemple d'annonce publiée par un professeur. En mode Invité, vous consultez l'interface uniquement sans recevoir de vraies annonces ni répondre.",
-            createdAt = Timestamp.now()
+            createdAt = SvtTimestamp.now()
         ),
         Announcement(
             id = "demo_ann_2",
@@ -142,7 +142,7 @@ object GuestDemoData {
             teacherId = "guest_demo_teacher",
             title = "Travaux pratiques Labo SVT",
             content = "Découvrez les outils SVT intégrés dans l'onglet Labo SVT : Glossaire, Cartes Mémo, Simulateur ADN → Protéine et Calculateur Microscope.",
-            createdAt = Timestamp.now()
+            createdAt = SvtTimestamp.now()
         )
     )
 

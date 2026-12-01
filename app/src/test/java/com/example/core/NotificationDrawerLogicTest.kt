@@ -1,7 +1,7 @@
 package com.example.core
 
 import com.example.data.model.StudentNotification
-import com.google.firebase.Timestamp
+import com.example.data.model.SvtTimestamp
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -30,19 +30,19 @@ class NotificationDrawerLogicTest {
             id = "n1",
             type = "quiz",
             title = "QCM 1",
-            createdAt = Timestamp(1_000L, 0)
+            createdAt = SvtTimestamp(1_000L, 0)
         )
         val middle = StudentNotification(
             id = "n2",
             type = "badge",
             title = "Badge",
-            createdAt = Timestamp(2_000L, 0)
+            createdAt = SvtTimestamp(2_000L, 0)
         )
         val newest = StudentNotification(
             id = "n3",
             type = "announcement",
             title = "Annonce",
-            createdAt = Timestamp(3_000L, 0)
+            createdAt = SvtTimestamp(3_000L, 0)
         )
 
         val sorted = NotificationDrawerLogic.sortNotifications(
@@ -59,31 +59,31 @@ class NotificationDrawerLogicTest {
             id = "badge_unread",
             type = "badge",
             isRead = false,
-            createdAt = Timestamp(5_000L, 0)
+            createdAt = SvtTimestamp(5_000L, 0)
         )
         val announcementUnread = StudentNotification(
             id = "ann_unread",
             type = "announcement",
             isRead = false,
-            createdAt = Timestamp(4_000L, 0)
+            createdAt = SvtTimestamp(4_000L, 0)
         )
         val quizRead = StudentNotification(
             id = "quiz_read",
             type = "quiz",
             isRead = true,
-            createdAt = Timestamp(3_000L, 0)
+            createdAt = SvtTimestamp(3_000L, 0)
         )
         val quizUnreadOld = StudentNotification(
             id = "quiz_unread_old",
             type = "quiz",
             isRead = false,
-            createdAt = Timestamp(1_000L, 0)
+            createdAt = SvtTimestamp(1_000L, 0)
         )
         val messageUnreadNew = StudentNotification(
             id = "msg_unread_new",
             type = "message",
             isRead = false,
-            createdAt = Timestamp(2_000L, 0)
+            createdAt = SvtTimestamp(2_000L, 0)
         )
 
         val sorted = NotificationDrawerLogic.sortNotifications(

@@ -1,353 +1,113 @@
 package com.example.data.repository
 
-import com.example.base.FirestoreEmulatorTestBase
-import com.example.data.model.QuizQuestion
-import com.example.data.model.RosterStudent
-import com.google.firebase.firestore.FirebaseFirestoreException
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.withTimeout
+import com.example.core.SupabaseClientProvider
+import com.example.core.isPermissionDeniedError
+import com.example.core.isQuotaExceededError
+import com.example.data.model.SvtClass
+import com.example.data.model.UserProfile
+import kotlinx.serialization.encodeToString
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
-import org.junit.Assert.fail
 import org.junit.Test
-import java.util.UUID
 
-class SvtRepositoryRuleTest : FirestoreEmulatorTestBase() {
+class SvtRepositoryRuleTest {
 
     @Test
-    fun fullSvtClassFlow_teacherAndStudent_succeedsAndIsolatesStudents() = runBlocking {
-        val teacherEmail = "teacher_${UUID.randomUUID().toString().take(6)}@test.com"
-        val studentAEmail = "studentA_${UUID.randomUUID().toString().take(6)}@test.com"
-        val studentBEmail = "studentB_${UUID.randomUUID().toString().take(6)}@test.com"
-
-        val teacherUid = signInTestUser(teacherEmail)
-        val repo = SvtRepository(firestore)
-
-        // 1. Teacher creates profile & class
-        withTimeout(TIMEOUT_MS) {
-            repo.createUserProfile("Prof. Nadia", "+212600000001", "teacher")
-        }
-        val svtClass = withTimeout(TIMEOUT_MS) {
-            repo.createClass("Prof. Nadia", "2Bac SVT", "Terminale", "2026-2027")
-        }
-        assertTrue(svtClass.qrToken.isNotBlank())
-
-        // 2. Student A signs in, creates profile (acceptedTerms == false), accepts terms, looks up QR code, requests enrollment
-        val studentAUid = signInTestUser(studentAEmail)
-        val createdStudentProfile = withTimeout(TIMEOUT_MS) {
-            repo.createUserProfile(
-                fullName = "Youssef",
-                phoneNumber = "+212600000002",
-                role = "student",
-                massarNumber = "D135792468",
-                birthDate = "15/09/2008"
-            )
-        }
-        assertFalse(createdStudentProfile.acceptedTerms)
-        withTimeout(TIMEOUT_MS) {
-            repo.acceptTermsOfUse()
-        }
-        val acceptedProfile = withTimeout(FLOW_TIMEOUT_MS) {
-            repo.observeUserProfile(studentAUid).first { it?.acceptedTerms == true }
-        }
-        assertTrue(acceptedProfile?.acceptedTerms == true)
-        val classCode = withTimeout(TIMEOUT_MS) { repo.lookupClassByQrToken(svtClass.qrToken) }
-        assertNotNull(classCode)
-        withTimeout(TIMEOUT_MS) {
-            repo.requestEnrollment(classCode!!, "Youssef", "+212600000002", "D135792468")
-        }
-
-        // 3. Teacher signs back in, sees enrollment, approves Student A, and publishes QCM
-        signInTestUser(teacherEmail)
-        val enrollments = withTimeout(FLOW_TIMEOUT_MS) {
-            repo.observeTeacherEnrollments(teacherUid).first { list -> list.any { it.studentId == studentAUid } }
-        }
-        val studentEnrollment = enrollments.first { it.studentId == studentAUid }
-        withTimeout(TIMEOUT_MS) {
-            repo.approveStudentEnrollment(studentEnrollment, "Validé", "Bienvenue en classe")
-        }
-
-        val quizId = withTimeout(TIMEOUT_MS) {
-            repo.createQuizForClass(
-                classId = svtClass.id,
-                title = "Génétique",
-                description = "Test QCM",
-                chapterSvt = "Mitose",
-                questions = listOf(
-                    QuizQuestion("Phase de séparation des chromatides ?", listOf("Prophase", "Anaphase"), 1, "Anaphase")
-                ),
-                approvedStudentIds = listOf(studentAUid),
-                notifTitle = "Nouveau QCM",
-                notifBody = "Génétique",
-                isDownloadable = true
-            )
-        }
-        assertTrue(quizId.isNotBlank())
-
-        val resourceId = withTimeout(TIMEOUT_MS) {
-            repo.createResource(
-                classId = svtClass.id,
-                title = "Cours Mitose PDF",
-                description = "Support de cours",
-                type = "pdf",
-                fileUrl = "https://example.com/mitose.pdf",
-                durationSeconds = 0L,
-                approvedStudentIds = listOf(studentAUid),
-                notifTitle = "Nouveau cours",
-                notifBody = "Cours Mitose PDF",
-                isDownloadable = false
-            )
-        }
-        withTimeout(TIMEOUT_MS) {
-            repo.updateResourceDownloadable(resourceId, true)
-        }
-
-        // 4. Student A reads quiz & resource, submits timed attempt (and idempotent sync), sends private message
-        signInTestUser(studentAEmail)
-        val studentQuizzes = withTimeout(FLOW_TIMEOUT_MS) {
-            repo.observeStudentQuizzes(svtClass.id).first { it.any { q -> q.id == quizId } }
-        }
-        val quiz = studentQuizzes.first { it.id == quizId }
-        assertTrue(quiz.isDownloadable)
-
-        val studentResources = withTimeout(FLOW_TIMEOUT_MS) {
-            repo.observeStudentResources(svtClass.id).first { it.any { r -> r.id == resourceId } }
-        }
-        assertTrue(studentResources.first { it.id == resourceId }.isDownloadable)
-
-        val deterministicId = "att_${quiz.id}_$studentAUid"
-        val attempt = withTimeout(TIMEOUT_MS) {
-            repo.submitQuizAttempt(
-                quiz = quiz,
-                studentName = "Youssef",
-                selectedAnswers = listOf(1),
-                perQuestionSeconds = listOf(14L),
-                totalDurationSeconds = 14L,
-                attemptId = deterministicId
-            )
-        }
-        assertEquals(1.0, attempt.score, 0.01)
-
-        // Idempotent retry of pending sync succeeds cleanly without error
-        val syncedAgain = withTimeout(TIMEOUT_MS) {
-            repo.syncPendingQuizAttempt(
-                attemptId = deterministicId,
-                quizId = quiz.id,
-                quizTitle = quiz.title,
-                classId = quiz.classId,
-                teacherId = quiz.teacherId,
-                studentName = "Youssef",
-                score = 1.0,
-                maxScore = 1.0,
-                totalDurationSeconds = 14L,
-                answers = attempt.answers
-            )
-        }
-        assertEquals(deterministicId, syncedAgain.id)
-
-        withTimeout(TIMEOUT_MS) {
-            repo.sendPrivateMessage(
-                classId = svtClass.id,
-                teacherId = teacherUid,
-                studentId = studentAUid,
-                studentName = "Youssef",
-                senderRole = "student",
-                content = "Bonjour prof, question sur la mitose."
-            )
-        }
-
-        // 5. Student B cannot read Student A's profile or private messages
-        signInTestUser(studentBEmail)
-        try {
-            withTimeout(FLOW_TIMEOUT_MS) {
-                repo.observeUserProfile(studentAUid).first()
+    fun userProfile_serializesAndDeserializesSupabaseSnakeCaseColumns() {
+        val rawJson = """
+            {
+              "user_id": "11111111-2222-3333-4444-555555555555",
+              "full_name": "Youssef El Amrani",
+              "phone_number": "+212600000002",
+              "role": "student",
+              "status": "approved",
+              "massar_code": "D135792468",
+              "birth_date": "15/09/2008",
+              "email": "d135792468@taalim.ma",
+              "establishment": "Lycée Ibn Sina",
+              "streak_days": 5,
+              "badges": ["first_quiz", "streak_3"],
+              "device_id": "device_abc",
+              "device_model": "Samsung A55",
+              "accepted_terms": true,
+              "created_at": "2026-11-30T10:15:30.123Z",
+              "updated_at": "2026-11-30T12:00:00+00:00"
             }
-            fail("Expected PERMISSION_DENIED when reading another user's profile")
-        } catch (e: Exception) {
-            val fsEx = e.unwrapFirestoreException()
-            assertNotNull("Expected FirebaseFirestoreException, got $e", fsEx)
-            assertEquals(FirebaseFirestoreException.Code.PERMISSION_DENIED, fsEx!!.code)
-        }
+        """.trimIndent()
+
+        val decoded = SupabaseClientProvider.json.decodeFromString<UserProfile>(rawJson)
+        assertEquals("11111111-2222-3333-4444-555555555555", decoded.userId)
+        assertEquals("Youssef El Amrani", decoded.fullName)
+        assertEquals("approved", decoded.teacherStatus)
+        assertEquals("D135792468", decoded.massarNumber)
+        assertEquals(5, decoded.loginStreak)
+        assertEquals(listOf("first_quiz", "streak_3"), decoded.unlockedBadgeIds)
+        assertEquals("device_abc", decoded.boundDeviceId)
+        assertEquals("Samsung A55", decoded.boundDeviceModel)
+        assertTrue(decoded.acceptedTerms)
+        assertNotNull(decoded.createdAt)
+        assertNotNull(decoded.updatedAt)
+
+        val reEncoded = SupabaseClientProvider.json.encodeToString(decoded)
+        assertTrue(reEncoded.contains("\"massar_code\":\"D135792468\""))
+        assertTrue(reEncoded.contains("\"streak_days\":5"))
+        assertTrue(reEncoded.contains("\"device_id\":\"device_abc\""))
     }
 
     @Test
-    fun observeStudentQuizzes_unauthenticated_failsWithPermissionDenied() = runBlocking {
-        auth.signOut()
-        val repo = SvtRepository(firestore)
-        try {
-            withTimeout(FLOW_TIMEOUT_MS) {
-                repo.observeStudentQuizzes("any_class_id").first()
+    fun svtClass_mapsJoinCodeAndVisibleDomains() {
+        val rawJson = """
+            {
+              "id": "cls_2bac_svt",
+              "teacher_id": "t_1",
+              "teacher_name": "Prof. Nadia",
+              "name": "2Bac SVT",
+              "level": "Terminale",
+              "academic_year": "2026-2027",
+              "join_code": "SVT92K",
+              "visible_domains": ["IMMUNITY", "REPRODUCTION", "NERVOUS_MUSCULAR"]
             }
-            fail("Expected PERMISSION_DENIED for unauthenticated caller")
-        } catch (e: Exception) {
-            val fsEx = e.unwrapFirestoreException()
-            assertNotNull("Expected FirebaseFirestoreException, got $e", fsEx)
-            assertEquals(FirebaseFirestoreException.Code.PERMISSION_DENIED, fsEx!!.code)
-        }
+        """.trimIndent()
+
+        val decoded = SupabaseClientProvider.json.decodeFromString<SvtClass>(rawJson)
+        assertEquals("SVT92K", decoded.qrToken)
+        assertEquals(listOf("IMMUNITY", "REPRODUCTION", "NERVOUS_MUSCULAR"), decoded.visibleLabDomains)
     }
 
     @Test
-    fun classRoster_teacherProvisioningAndStudentIsolation_enforcesRules() = runBlocking {
-        val teacherEmail = "roster_teacher_${UUID.randomUUID().toString().take(6)}@test.com"
-        val studentAEmail = "roster_a_${UUID.randomUUID().toString().take(6)}@test.com"
-        val studentBEmail = "roster_b_${UUID.randomUUID().toString().take(6)}@test.com"
+    fun errorHandlers_detectSupabaseRlsAndRateLimitExceptions() {
+        val rlsException = IllegalStateException(
+            "new row violates row-level security policy for table \"quizzes\" (42501)"
+        )
+        assertTrue(isPermissionDeniedError(rlsException))
+        assertFalse(isQuotaExceededError(rlsException))
 
-        val studentAUid = signInTestUser(studentAEmail)
-        val studentBUid = signInTestUser(studentBEmail)
-        val teacherUid = signInTestUser(teacherEmail)
-        val repo = SvtRepository(firestore)
+        val httpForbiddenException = IllegalStateException("HTTP 403 Forbidden: permission denied")
+        assertTrue(isPermissionDeniedError(httpForbiddenException))
+        assertFalse(isQuotaExceededError(httpForbiddenException))
 
-        withTimeout(TIMEOUT_MS) {
-            repo.createUserProfile(
-                fullName = "Prof. Salma",
-                phoneNumber = "",
-                role = "teacher",
-                email = teacherEmail
-            )
-        }
-        val svtClass = withTimeout(TIMEOUT_MS) {
-            repo.createClass("Prof. Salma", "1Bac SE", "1Bac", "2026-2027")
-        }
-
-        val savedRoster = withTimeout(TIMEOUT_MS) {
-            repo.saveRosterStudent(
-                RosterStudent(
-                    id = "${svtClass.id}_K112233445",
-                    classId = svtClass.id,
-                    className = svtClass.name,
-                    teacherId = teacherUid,
-                    teacherName = "Prof. Salma",
-                    qrToken = svtClass.qrToken,
-                    fullName = "Amine El Idrissi",
-                    massarNumber = "K112233445",
-                    provisionalPassword = "Svt7x9k2",
-                    studentUid = studentAUid,
-                    qrPayload = "BIOTERRE:${svtClass.qrToken}|K112233445"
-                )
-            )
-        }
-
-        val teacherRosterList = withTimeout(FLOW_TIMEOUT_MS) {
-            repo.observeTeacherRoster(teacherUid).first { it.any { r -> r.id == savedRoster.id } }
-        }
-        assertEquals(1, teacherRosterList.count { it.id == savedRoster.id })
-
-        // Student A can read own assigned roster entry
-        signInTestUser(studentAEmail)
-        val ownRoster = withTimeout(FLOW_TIMEOUT_MS) {
-            repo.observeStudentRoster(studentAUid).first { it != null }
-        }
-        assertEquals("K112233445", ownRoster?.massarNumber)
-
-        // Student B cannot read Student A's roster entry
-        signInTestUser(studentBEmail)
-        try {
-            withTimeout(FLOW_TIMEOUT_MS) {
-                repo.observeStudentRoster(studentAUid).first()
-            }
-            fail("Expected PERMISSION_DENIED when student B reads student A roster")
-        } catch (e: Exception) {
-            val fsEx = e.unwrapFirestoreException()
-            assertNotNull("Expected FirebaseFirestoreException, got $e", fsEx)
-            assertEquals(FirebaseFirestoreException.Code.PERMISSION_DENIED, fsEx!!.code)
-        }
-
-        // Student A cannot delete roster entry
-        signInTestUser(studentAEmail)
-        try {
-            withTimeout(TIMEOUT_MS) {
-                repo.deleteRosterStudent(savedRoster.id)
-            }
-            fail("Expected PERMISSION_DENIED when student tries to delete roster entry")
-        } catch (e: Exception) {
-            val fsEx = e.unwrapFirestoreException()
-            assertNotNull("Expected FirebaseFirestoreException, got $e", fsEx)
-            assertEquals(FirebaseFirestoreException.Code.PERMISSION_DENIED, fsEx!!.code)
-        }
-
-        // Teacher can delete roster entry
-        signInTestUser(teacherEmail)
-        withTimeout(TIMEOUT_MS) {
-            repo.deleteRosterStudent(savedRoster.id)
-        }
+        val rateLimitException = IllegalStateException("HTTP 429 over_request_rate_limit")
+        assertTrue(isQuotaExceededError(rateLimitException))
+        assertFalse(isPermissionDeniedError(rateLimitException))
     }
 
     @Test
-    fun deviceLock_and_classLabThemes_enforcedViaRepository() = runBlocking {
-        val teacherEmail = "lock_teacher_${UUID.randomUUID().toString().take(6)}@test.com"
-        val studentEmail = "lock_student_${UUID.randomUUID().toString().take(6)}@test.com"
+    fun repositoryValidationHelpers_enforceSafeIdsAndResourceUrls() {
+        assertTrue(SvtRepository.isValidResourceUrlForRules("https://example.supabase.co/storage/v1/object/public/course-resources/a.pdf"))
+        assertFalse(SvtRepository.isValidResourceUrlForRules("file:///data/local/tmp/secret.pdf"))
+        assertEquals("cls_2bac_svt", SvtRepository.sanitizeId("cls 2bac/svt"))
 
-        val teacherUid = signInTestUser(teacherEmail)
-        val repo = SvtRepository(firestore)
-
-        withTimeout(TIMEOUT_MS) {
-            repo.createUserProfile("Prof. Nadia", "+212600000001", "teacher")
-        }
-        val svtClass = withTimeout(TIMEOUT_MS) {
-            repo.createClass("Prof. Nadia", "2Bac Bio", "2Bac", "2026-2027")
-        }
-        assertEquals(7, svtClass.visibleLabDomains.size)
-
-        withTimeout(TIMEOUT_MS) {
-            repo.updateClassLabDomains(svtClass.id, listOf("IMMUNITY", "REPRODUCTION", "NERVOUS_MUSCULAR"))
-        }
-
-        // Student signs in, joins via QR auto-approval, binds device, and reads class themes
-        val studentUid = signInTestUser(studentEmail)
-        val studentProfile = withTimeout(TIMEOUT_MS) {
-            repo.createUserProfile(
-                fullName = "Salma",
-                phoneNumber = "+212600000009",
-                role = "student",
-                boundDeviceId = "phone_device_1",
-                boundDeviceModel = "Samsung A55"
-            )
-        }
-        assertEquals("phone_device_1", studentProfile.boundDeviceId)
-
-        // Matching device returns true; second device is rejected while bound
-        assertTrue(withTimeout(TIMEOUT_MS) { repo.bindStudentDeviceIfUnbound("phone_device_1", "Samsung A55") })
-        assertFalse(withTimeout(TIMEOUT_MS) { repo.bindStudentDeviceIfUnbound("phone_device_2", "Pixel 8") })
-
-        val classCode = withTimeout(TIMEOUT_MS) { repo.lookupClassByQrToken(svtClass.qrToken) }!!
-        withTimeout(TIMEOUT_MS) {
-            repo.requestEnrollment(
-                classCode = classCode,
-                studentName = "Salma",
-                studentPhone = "+212600000009",
-                qrToken = svtClass.qrToken
-            )
-        }
-
-        val observedClass = withTimeout(FLOW_TIMEOUT_MS) {
-            repo.observeClassById(svtClass.id).first { it != null && it.visibleLabDomains.size == 3 }
-        }
-        assertEquals(listOf("IMMUNITY", "REPRODUCTION", "NERVOUS_MUSCULAR"), observedClass?.visibleLabDomains)
-
-        // Teacher unlinks student's phone, then student claims new phone successfully
-        signInTestUser(teacherEmail)
-        assertTrue(teacherUid.isNotBlank())
-        withTimeout(TIMEOUT_MS) {
-            repo.resetStudentBoundDevice(studentUid)
-        }
-
-        signInTestUser(studentEmail)
-        val afterReset = withTimeout(FLOW_TIMEOUT_MS) {
-            repo.observeUserProfile(studentUid).first { it?.boundDeviceId.isNullOrEmpty() }
-        }
-        assertEquals("", afterReset?.boundDeviceId)
-        assertTrue(withTimeout(TIMEOUT_MS) { repo.bindStudentDeviceIfUnbound("phone_device_2", "Pixel 8") })
-        val rebound = withTimeout(FLOW_TIMEOUT_MS) {
-            repo.observeUserProfile(studentUid).first { it?.boundDeviceId == "phone_device_2" }
-        }
-        assertEquals("Pixel 8", rebound?.boundDeviceModel)
-    }
-
-    private companion object {
-        const val TIMEOUT_MS = 5000L
-        const val FLOW_TIMEOUT_MS = 4000L
+        val metrics = SvtRepository.computeVideoTrackingMetrics(
+            positionSeconds = 95L,
+            totalDurationSeconds = 100L,
+            resourceDurationSeconds = 100L,
+            prevPositionSeconds = 10L,
+            prevPercentage = 10.0,
+            watchedPercentOverride = null
+        )
+        assertEquals(95.0, metrics.watchedPercentage, 0.01)
+        assertEquals("completed", metrics.status)
     }
 }

@@ -54,30 +54,23 @@ import com.example.data.repository.ResourceReadException
 import com.example.data.repository.ResourceUploadTooLargeException
 import com.example.data.repository.SvtRepository
 import com.example.data.svt.SvtDomain
+import com.example.core.SupabaseClientProvider
+import com.example.ui.screens.isInvalidCredentialsError
+import com.example.ui.screens.isUserAlreadyExistsError
 import com.example.ui.screens.mapFirebaseAuthError
-import com.google.firebase.Firebase
-import com.google.firebase.FirebaseApp
-import com.google.firebase.appcheck.FirebaseAppCheck
-import com.google.firebase.auth.EmailAuthProvider
-import com.google.firebase.auth.FirebaseAuth
-import com.google.firebase.auth.FirebaseAuthException
-import com.google.firebase.auth.FirebaseAuthInvalidCredentialsException
-import com.google.firebase.auth.FirebaseAuthInvalidUserException
-import com.google.firebase.auth.FirebaseAuthRecentLoginRequiredException
-import com.google.firebase.auth.FirebaseAuthUserCollisionException
-import com.google.firebase.auth.auth
-import com.google.firebase.firestore.FirebaseFirestoreException
+import com.example.ui.screens.normalizedAuthCode
+import io.github.jan.supabase.auth.auth
+import io.github.jan.supabase.auth.exception.AuthRestException
+import io.github.jan.supabase.auth.providers.builtin.Email
+import io.github.jan.supabase.postgrest.exception.PostgrestRestException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.withTimeoutOrNull
-import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -89,7 +82,8 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.tasks.await
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import java.util.Locale
 
 sealed interface ProfileGateState {
@@ -165,15 +159,9 @@ class SvtMainViewModel(
     private val _streamRetryTrigger = MutableStateFlow(0)
     private val _authReloadTick = MutableStateFlow(0)
 
-    private val authActiveForUserFlow: Flow<Boolean> = callbackFlow {
-        val auth = Firebase.auth
-        val listener = FirebaseAuth.AuthStateListener { firebaseAuth ->
-            trySend(firebaseAuth.currentUser?.uid == currentUserId)
-        }
-        trySend(auth.currentUser?.uid == currentUserId)
-        auth.addAuthStateListener(listener)
-        awaitClose { auth.removeAuthStateListener(listener) }
-    }.distinctUntilChanged()
+    private val authActiveForUserFlow: Flow<Boolean> = SupabaseClientProvider.authStateFlow()
+        .map { user -> user?.id == currentUserId }
+        .distinctUntilChanged()
 
     private val isSessionActiveFlow: StateFlow<Boolean> = combine(
         _sessionEnded,
@@ -183,35 +171,40 @@ class SvtMainViewModel(
     }.stateIn(
         scope = viewModelScope,
         started = SharingStarted.Eagerly,
-        initialValue = !_sessionEnded.value && Firebase.auth.currentUser?.uid == currentUserId
+        initialValue = !_sessionEnded.value && SupabaseClientProvider.currentUserIdOrNull() == currentUserId
     )
 
-    val isOwnerAdminEmail: StateFlow<Boolean> = _authReloadTick.map {
-        Firebase.auth.currentUser?.email.equals(
+    val isOwnerAdminEmail: StateFlow<Boolean> = combine(
+        SupabaseClientProvider.authStateFlow(),
+        _authReloadTick
+    ) { user, _ ->
+        user?.email.equals(
             SvtBackgroundNotificationWorker.OWNER_ADMIN_EMAIL,
             ignoreCase = true
         )
     }.stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(STREAM_STOP_TIMEOUT_MS),
-        initialValue = Firebase.auth.currentUser?.email.equals(
+        initialValue = SupabaseClientProvider.currentUserEmailOrNull().equals(
             SvtBackgroundNotificationWorker.OWNER_ADMIN_EMAIL,
             ignoreCase = true
         )
     )
 
-    val isVerifiedOwnerAdmin: StateFlow<Boolean> = _authReloadTick.map {
-        val u = Firebase.auth.currentUser
-        u != null &&
-            u.email.equals(SvtBackgroundNotificationWorker.OWNER_ADMIN_EMAIL, ignoreCase = true) &&
-            u.isEmailVerified
+    val isVerifiedOwnerAdmin: StateFlow<Boolean> = combine(
+        SupabaseClientProvider.authStateFlow(),
+        _authReloadTick
+    ) { user, _ ->
+        user != null &&
+            user.email.equals(SvtBackgroundNotificationWorker.OWNER_ADMIN_EMAIL, ignoreCase = true) &&
+            (user.emailConfirmedAt != null || user.confirmedAt != null)
     }.stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(STREAM_STOP_TIMEOUT_MS),
-        initialValue = Firebase.auth.currentUser?.let { u ->
-            u.email.equals(SvtBackgroundNotificationWorker.OWNER_ADMIN_EMAIL, ignoreCase = true) &&
-                u.isEmailVerified
-        } == true
+        initialValue = SupabaseClientProvider.currentUserEmailOrNull().equals(
+            SvtBackgroundNotificationWorker.OWNER_ADMIN_EMAIL,
+            ignoreCase = true
+        ) && SupabaseClientProvider.isCurrentEmailVerified()
     )
 
     val profileState: StateFlow<ProfileGateState> = combine(
@@ -226,32 +219,11 @@ class SvtMainViewModel(
                     repository.observeUserProfile(currentUserId)
                         .map<UserProfile?, Result<UserProfile?>> { Result.success(it) }
                         .catch { error ->
-                            val fsErr = generateSequence(error) { it.cause }
-                                .filterIsInstance<FirebaseFirestoreException>()
+                            val pgErr = generateSequence(error) { it.cause }
+                                .filterIsInstance<PostgrestRestException>()
                                 .firstOrNull()
-                            if (fsErr == null && error is CancellationException) throw error
-                            var reportedError: Throwable = fsErr ?: error
-                            if (isPermissionDeniedError(reportedError) &&
-                                !isQuotaExceededError(reportedError) &&
-                                !isAppCheckError(reportedError) &&
-                                runCatching { FirebaseApp.getApps(context).isNotEmpty() }.getOrDefault(false)
-                            ) {
-                                val tokenCheckError = try {
-                                    withTimeoutOrNull(3500L) {
-                                        FirebaseAppCheck.getInstance().getAppCheckToken(false).await()
-                                    }
-                                    null
-                                } catch (t: CancellationException) {
-                                    throw t
-                                } catch (t: Throwable) {
-                                    t
-                                }
-                                if (tokenCheckError != null &&
-                                    (isAppCheckError(tokenCheckError) || isQuotaExceededError(tokenCheckError))
-                                ) {
-                                    reportedError = tokenCheckError
-                                }
-                            }
+                            if (pgErr == null && error is CancellationException) throw error
+                            val reportedError: Throwable = pgErr ?: error
                             Log.w(TAG, "Profile stream error", reportedError)
                             emit(Result.failure(reportedError))
                         }
@@ -342,74 +314,74 @@ class SvtMainViewModel(
         active && role == "teacher" && isVerifiedAdmin
     }.distinctUntilChanged().flatMapLatest { eligible ->
         if (eligible) repository.observeAllTeachers()
-            .catchPreservingLast(isNonCancellableFirestoreError = { it is FirebaseFirestoreException }) {}
+            .catchPreservingLast(isNonCancellableFirestoreError = { it is PostgrestRestException }) {}
         else flowOf(emptyList())
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STREAM_STOP_TIMEOUT_MS), emptyList())
 
     // Teacher streams (strictly gated on active session + approved teacher or verified admin)
     val teacherClasses: StateFlow<List<SvtClass>> = canTeacherAccessFlow.flatMapLatest { eligible ->
         if (eligible) repository.observeTeacherClasses(currentUserId)
-            .catchPreservingLast(isNonCancellableFirestoreError = { it is FirebaseFirestoreException }) { reportStreamError(it) }
+            .catchPreservingLast(isNonCancellableFirestoreError = { it is PostgrestRestException }) { reportStreamError(it) }
         else flowOf(emptyList())
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STREAM_STOP_TIMEOUT_MS), emptyList())
 
     val teacherEnrollments: StateFlow<List<Enrollment>> = canTeacherAccessFlow.flatMapLatest { eligible ->
         if (eligible) repository.observeTeacherEnrollments(currentUserId)
-            .catchPreservingLast(isNonCancellableFirestoreError = { it is FirebaseFirestoreException }) { reportStreamError(it) }
+            .catchPreservingLast(isNonCancellableFirestoreError = { it is PostgrestRestException }) { reportStreamError(it) }
         else flowOf(emptyList())
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STREAM_STOP_TIMEOUT_MS), emptyList())
 
     val teacherQuizzes: StateFlow<List<Quiz>> = canTeacherAccessFlow.flatMapLatest { eligible ->
         if (eligible) repository.observeTeacherQuizzes(currentUserId)
-            .catchPreservingLast(isNonCancellableFirestoreError = { it is FirebaseFirestoreException }) { reportStreamError(it) }
+            .catchPreservingLast(isNonCancellableFirestoreError = { it is PostgrestRestException }) { reportStreamError(it) }
         else flowOf(emptyList())
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STREAM_STOP_TIMEOUT_MS), emptyList())
 
     val teacherAttempts: StateFlow<List<QuizAttempt>> = canTeacherAccessFlow.flatMapLatest { eligible ->
         if (eligible) repository.observeTeacherAttempts(currentUserId)
-            .catchPreservingLast(isNonCancellableFirestoreError = { it is FirebaseFirestoreException }) { reportStreamError(it) }
+            .catchPreservingLast(isNonCancellableFirestoreError = { it is PostgrestRestException }) { reportStreamError(it) }
         else flowOf(emptyList())
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STREAM_STOP_TIMEOUT_MS), emptyList())
 
     val teacherResources: StateFlow<List<CourseResource>> = canTeacherAccessFlow.flatMapLatest { eligible ->
         if (eligible) repository.observeTeacherResources(currentUserId)
-            .catchPreservingLast(isNonCancellableFirestoreError = { it is FirebaseFirestoreException }) { reportStreamError(it) }
+            .catchPreservingLast(isNonCancellableFirestoreError = { it is PostgrestRestException }) { reportStreamError(it) }
         else flowOf(emptyList())
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STREAM_STOP_TIMEOUT_MS), emptyList())
 
     val teacherVideoTracking: StateFlow<List<VideoTracking>> = canTeacherAccessFlow.flatMapLatest { eligible ->
         if (eligible) repository.observeTeacherVideoTracking(currentUserId)
-            .catchPreservingLast(isNonCancellableFirestoreError = { it is FirebaseFirestoreException }) { reportStreamError(it) }
+            .catchPreservingLast(isNonCancellableFirestoreError = { it is PostgrestRestException }) { reportStreamError(it) }
         else flowOf(emptyList())
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STREAM_STOP_TIMEOUT_MS), emptyList())
 
     val teacherAnnouncements: StateFlow<List<Announcement>> = canTeacherAccessFlow.flatMapLatest { eligible ->
         if (eligible) repository.observeTeacherAnnouncements(currentUserId)
-            .catchPreservingLast(isNonCancellableFirestoreError = { it is FirebaseFirestoreException }) { reportStreamError(it) }
+            .catchPreservingLast(isNonCancellableFirestoreError = { it is PostgrestRestException }) { reportStreamError(it) }
         else flowOf(emptyList())
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STREAM_STOP_TIMEOUT_MS), emptyList())
 
     val teacherMessages: StateFlow<List<PrivateMessage>> = canTeacherAccessFlow.flatMapLatest { eligible ->
         if (eligible) repository.observeTeacherMessages(currentUserId)
-            .catchPreservingLast(isNonCancellableFirestoreError = { it is FirebaseFirestoreException }) { reportStreamError(it) }
+            .catchPreservingLast(isNonCancellableFirestoreError = { it is PostgrestRestException }) { reportStreamError(it) }
         else flowOf(emptyList())
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STREAM_STOP_TIMEOUT_MS), emptyList())
 
     val teacherRoster: StateFlow<List<RosterStudent>> = canTeacherAccessFlow.flatMapLatest { eligible ->
         if (eligible) repository.observeTeacherRoster(currentUserId)
-            .catchPreservingLast(isNonCancellableFirestoreError = { it is FirebaseFirestoreException }) { reportStreamError(it) }
+            .catchPreservingLast(isNonCancellableFirestoreError = { it is PostgrestRestException }) { reportStreamError(it) }
         else flowOf(emptyList())
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STREAM_STOP_TIMEOUT_MS), emptyList())
 
     val teacherEstablishments: StateFlow<List<Establishment>> = canTeacherAccessFlow.flatMapLatest { eligible ->
         if (eligible) repository.observeTeacherEstablishments(currentUserId)
-            .catchPreservingLast(isNonCancellableFirestoreError = { it is FirebaseFirestoreException }) { reportStreamError(it) }
+            .catchPreservingLast(isNonCancellableFirestoreError = { it is PostgrestRestException }) { reportStreamError(it) }
         else flowOf(emptyList())
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STREAM_STOP_TIMEOUT_MS), emptyList())
 
     val teacherCustomGlossary: StateFlow<List<CustomGlossaryEntry>> = canTeacherAccessFlow.flatMapLatest { eligible ->
         if (eligible) repository.observeTeacherGlossaryEntries(currentUserId)
-            .catchPreservingLast(isNonCancellableFirestoreError = { it is FirebaseFirestoreException }) { reportStreamError(it) }
+            .catchPreservingLast(isNonCancellableFirestoreError = { it is PostgrestRestException }) { reportStreamError(it) }
         else flowOf(emptyList())
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STREAM_STOP_TIMEOUT_MS), emptyList())
 
@@ -424,7 +396,7 @@ class SvtMainViewModel(
             ((state as? ProfileGateState.Ready)?.profile?.role != "teacher")
     }.distinctUntilChanged().flatMapLatest { eligible ->
         if (eligible) repository.observeStudentRoster(currentUserId)
-            .catchPreservingLast(isNonCancellableFirestoreError = { it is FirebaseFirestoreException }) {}
+            .catchPreservingLast(isNonCancellableFirestoreError = { it is PostgrestRestException }) {}
         else flowOf(null)
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STREAM_STOP_TIMEOUT_MS), null)
 
@@ -444,7 +416,7 @@ class SvtMainViewModel(
                             _optimisticEnrollment.value = null
                         }
                     }
-                    .catchPreservingLast(isNonCancellableFirestoreError = { it is FirebaseFirestoreException }) {
+                    .catchPreservingLast(isNonCancellableFirestoreError = { it is PostgrestRestException }) {
                         reportStreamError(it)
                     }
                 else flowOf(null)
@@ -468,7 +440,7 @@ class SvtMainViewModel(
     val studentClass: StateFlow<SvtClass?> = combine(approvedClassId, _streamRetryTrigger) { classId, _ -> classId }
         .flatMapLatest { classId ->
             if (classId != null) repository.observeClassById(classId)
-                .catchPreservingLast(isNonCancellableFirestoreError = { it is FirebaseFirestoreException }) { reportStreamError(it) }
+                .catchPreservingLast(isNonCancellableFirestoreError = { it is PostgrestRestException }) { reportStreamError(it) }
             else flowOf(null)
         }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STREAM_STOP_TIMEOUT_MS), null)
 
@@ -480,18 +452,29 @@ class SvtMainViewModel(
         }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STREAM_STOP_TIMEOUT_MS), SvtDomain.entries.toSet())
 
-    private val remoteStudentQuizzes: StateFlow<List<Quiz>> = approvedClassId.flatMapLatest { classId ->
+    private val remoteStudentQuizzes: StateFlow<List<Quiz>?> = approvedClassId.flatMapLatest { classId ->
         if (classId != null) repository.observeStudentQuizzes(classId)
-            .catchPreservingLast(isNonCancellableFirestoreError = { it is FirebaseFirestoreException }) { reportStreamError(it) }
+            .onEach { offlineStorage.saveCachedStudentQuizzes(it) }
+            .map<List<Quiz>, List<Quiz>?> { it }
+            .catch { error ->
+                val pgErr = generateSequence(error) { it.cause }
+                    .filterIsInstance<PostgrestRestException>()
+                    .firstOrNull()
+                if (pgErr == null && error is CancellationException) throw error
+                reportStreamError(pgErr ?: error)
+            }
         else flowOf(emptyList())
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STREAM_STOP_TIMEOUT_MS), emptyList())
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STREAM_STOP_TIMEOUT_MS), null)
 
     val studentQuizzes: StateFlow<List<Quiz>> = combine(
         remoteStudentQuizzes,
-        downloadedQuizzes
-    ) { remote, offlineMap ->
+        offlineStorage.cachedStudentQuizzes,
+        downloadedQuizzes,
+        isOnline
+    ) { remote, cachedCatalog, offlineMap, online ->
+        val base = if (!online && remote.isNullOrEmpty()) cachedCatalog else (remote ?: cachedCatalog)
         val byId = LinkedHashMap<String, Quiz>()
-        remote.forEach { byId[it.id] = it }
+        base.forEach { byId[it.id] = it }
         offlineMap.values.forEach { offlineQuiz ->
             if (!byId.containsKey(offlineQuiz.id)) {
                 byId[offlineQuiz.id] = offlineQuiz
@@ -502,7 +485,7 @@ class SvtMainViewModel(
 
     private val remoteStudentAttempts: StateFlow<List<QuizAttempt>> = isApprovedStudent.flatMapLatest { approved ->
         if (approved) repository.observeStudentAttempts(currentUserId)
-            .catchPreservingLast(isNonCancellableFirestoreError = { it is FirebaseFirestoreException }) {}
+            .catchPreservingLast(isNonCancellableFirestoreError = { it is PostgrestRestException }) {}
         else flowOf(emptyList())
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STREAM_STOP_TIMEOUT_MS), emptyList())
 
@@ -517,18 +500,25 @@ class SvtMainViewModel(
         pendingAsAttempts + remote
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STREAM_STOP_TIMEOUT_MS), emptyList())
 
-    private val remoteStudentResources: StateFlow<List<CourseResource>> = approvedClassId.flatMapLatest { classId ->
+    private val remoteStudentResources: StateFlow<List<CourseResource>?> = approvedClassId.flatMapLatest { classId ->
         if (classId != null) repository.observeStudentResources(classId)
-            .catchPreservingLast(isNonCancellableFirestoreError = { it is FirebaseFirestoreException }) {}
+            .onEach { offlineStorage.saveCachedStudentResources(it) }
+            .map<List<CourseResource>, List<CourseResource>?> { it }
+            .catch { error ->
+                if (error is CancellationException) throw error
+            }
         else flowOf(emptyList())
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STREAM_STOP_TIMEOUT_MS), emptyList())
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STREAM_STOP_TIMEOUT_MS), null)
 
     val studentResources: StateFlow<List<CourseResource>> = combine(
         remoteStudentResources,
-        downloadedResources
-    ) { remote, offlineMap ->
+        offlineStorage.cachedStudentResources,
+        downloadedResources,
+        isOnline
+    ) { remote, cachedCatalog, offlineMap, online ->
+        val base = if (!online && remote.isNullOrEmpty()) cachedCatalog else (remote ?: cachedCatalog)
         val byId = LinkedHashMap<String, CourseResource>()
-        remote.forEach { byId[it.id] = it }
+        base.forEach { byId[it.id] = it }
         offlineMap.values.forEach { downloaded ->
             if (!byId.containsKey(downloaded.resourceId)) {
                 byId[downloaded.resourceId] = downloaded.toCourseResource()
@@ -539,7 +529,7 @@ class SvtMainViewModel(
 
     private val remoteStudentVideoTracking: StateFlow<List<VideoTracking>> = isApprovedStudent.flatMapLatest { approved ->
         if (approved) repository.observeStudentVideoTracking(currentUserId)
-            .catchPreservingLast(isNonCancellableFirestoreError = { it is FirebaseFirestoreException }) {}
+            .catchPreservingLast(isNonCancellableFirestoreError = { it is PostgrestRestException }) {}
         else flowOf(emptyList())
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STREAM_STOP_TIMEOUT_MS), emptyList())
 
@@ -566,22 +556,46 @@ class SvtMainViewModel(
         filterVideoOnlyTrackings(trackings, resources)
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STREAM_STOP_TIMEOUT_MS), emptyList())
 
-    val studentAnnouncements: StateFlow<List<Announcement>> = approvedClassId.flatMapLatest { classId ->
+    private val remoteStudentAnnouncements: StateFlow<List<Announcement>?> = approvedClassId.flatMapLatest { classId ->
         if (classId != null) repository.observeStudentAnnouncements(classId)
-            .catchPreservingLast(isNonCancellableFirestoreError = { it is FirebaseFirestoreException }) {}
+            .onEach { offlineStorage.saveCachedStudentAnnouncements(it) }
+            .map<List<Announcement>, List<Announcement>?> { it }
+            .catch { error ->
+                if (error is CancellationException) throw error
+            }
         else flowOf(emptyList())
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STREAM_STOP_TIMEOUT_MS), null)
+
+    val studentAnnouncements: StateFlow<List<Announcement>> = combine(
+        remoteStudentAnnouncements,
+        offlineStorage.cachedStudentAnnouncements,
+        isOnline
+    ) { remote, cachedCatalog, online ->
+        if (!online && remote.isNullOrEmpty()) cachedCatalog else (remote ?: cachedCatalog)
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STREAM_STOP_TIMEOUT_MS), emptyList())
 
     val studentMessages: StateFlow<List<PrivateMessage>> = isApprovedStudent.flatMapLatest { approved ->
         if (approved) repository.observeStudentMessages(currentUserId)
-            .catchPreservingLast(isNonCancellableFirestoreError = { it is FirebaseFirestoreException }) {}
+            .catchPreservingLast(isNonCancellableFirestoreError = { it is PostgrestRestException }) {}
         else flowOf(emptyList())
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STREAM_STOP_TIMEOUT_MS), emptyList())
 
-    val studentCustomGlossary: StateFlow<List<CustomGlossaryEntry>> = isApprovedStudent.flatMapLatest { approved ->
+    private val remoteStudentCustomGlossary: StateFlow<List<CustomGlossaryEntry>?> = isApprovedStudent.flatMapLatest { approved ->
         if (approved) repository.observeStudentGlossaryEntries(currentUserId)
-            .catchPreservingLast(isNonCancellableFirestoreError = { it is FirebaseFirestoreException }) {}
+            .onEach { offlineStorage.saveCachedStudentGlossary(it) }
+            .map<List<CustomGlossaryEntry>, List<CustomGlossaryEntry>?> { it }
+            .catch { error ->
+                if (error is CancellationException) throw error
+            }
         else flowOf(emptyList())
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STREAM_STOP_TIMEOUT_MS), null)
+
+    val studentCustomGlossary: StateFlow<List<CustomGlossaryEntry>> = combine(
+        remoteStudentCustomGlossary,
+        offlineStorage.cachedStudentGlossary,
+        isOnline
+    ) { remote, cachedCatalog, online ->
+        if (!online && remote.isNullOrEmpty()) cachedCatalog else (remote ?: cachedCatalog)
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STREAM_STOP_TIMEOUT_MS), emptyList())
 
     val studentNotifications: StateFlow<List<StudentNotification>> = combine(
@@ -591,7 +605,7 @@ class SvtMainViewModel(
         active && role == "student"
     }.distinctUntilChanged().flatMapLatest { eligible ->
         if (eligible) repository.observeStudentNotifications(currentUserId)
-            .catchPreservingLast(isNonCancellableFirestoreError = { it is FirebaseFirestoreException }) {}
+            .catchPreservingLast(isNonCancellableFirestoreError = { it is PostgrestRestException }) {}
         else flowOf(emptyList())
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STREAM_STOP_TIMEOUT_MS), emptyList())
 
@@ -605,9 +619,9 @@ class SvtMainViewModel(
         when {
             !active -> flowOf(emptyList())
             teacherOk -> repository.observeTeacherAppUpdates(currentUserId)
-                .catchPreservingLast(isNonCancellableFirestoreError = { it is FirebaseFirestoreException }) {}
+                .catchPreservingLast(isNonCancellableFirestoreError = { it is PostgrestRestException }) {}
             classId != null -> repository.observeClassAppUpdates(classId)
-                .catchPreservingLast(isNonCancellableFirestoreError = { it is FirebaseFirestoreException }) {}
+                .catchPreservingLast(isNonCancellableFirestoreError = { it is PostgrestRestException }) {}
             else -> flowOf(emptyList())
         }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STREAM_STOP_TIMEOUT_MS), emptyList())
@@ -706,14 +720,14 @@ class SvtMainViewModel(
     }
 
     private fun reportStreamError(error: Throwable) {
-        val fsErr = generateSequence(error) { it.cause }
-            .filterIsInstance<FirebaseFirestoreException>()
+        val pgErr = generateSequence(error) { it.cause }
+            .filterIsInstance<PostgrestRestException>()
             .firstOrNull()
-        if (fsErr == null && error is CancellationException) throw error
-        if (isQuotaExceededError(error) || isPermissionDeniedError(error) || fsErr != null) {
+        if (pgErr == null && error is CancellationException) throw error
+        if (isQuotaExceededError(error) || isPermissionDeniedError(error) || pgErr != null) {
             _streamSyncError.value = userFriendlyFirestoreErrorMessage(
                 context,
-                fsErr ?: error,
+                pgErr ?: error,
                 error.localizedMessage ?: context.getString(R.string.permission_denied_error)
             )
         }
@@ -884,7 +898,7 @@ class SvtMainViewModel(
                     android.util.Patterns.EMAIL_ADDRESS.matcher(cleanRecoveryEmail).matches()
                 ) {
                     runCatching {
-                        Firebase.auth.currentUser?.verifyBeforeUpdateEmail(cleanRecoveryEmail)?.await()
+                        SupabaseClientProvider.updateEmail(cleanRecoveryEmail)
                     }
                 }
                 onComplete(true)
@@ -932,22 +946,24 @@ class SvtMainViewModel(
                 if (!cleanEmail.isNullOrBlank() &&
                     android.util.Patterns.EMAIL_ADDRESS.matcher(cleanEmail).matches()
                 ) {
-                    val user = Firebase.auth.currentUser
+                    val user = SupabaseClientProvider.currentUserOrNull()
                     if (user != null && !cleanEmail.equals(user.email, ignoreCase = true)) {
                         try {
-                            user.verifyBeforeUpdateEmail(cleanEmail).await()
+                            SupabaseClientProvider.updateEmail(cleanEmail)
                             uiContext?.let { ctx ->
                                 _statusMessage.value = ctx.getString(
                                     R.string.recovery_email_verification_sent,
                                     cleanEmail
                                 )
                             }
-                        } catch (_: FirebaseAuthRecentLoginRequiredException) {
-                            uiContext?.let { ctx ->
-                                _statusMessage.value = ctx.getString(R.string.recovery_email_reauth_hint)
+                        } catch (e: AuthRestException) {
+                            if (e.statusCode == 401 || e.message?.contains("reauth", ignoreCase = true) == true) {
+                                uiContext?.let { ctx ->
+                                    _statusMessage.value = ctx.getString(R.string.recovery_email_reauth_hint)
+                                }
                             }
                         } catch (_: Exception) {
-                            // Profile email already saved in Firestore; ignore transient auth verification errors
+                            // Profile email already saved; ignore transient auth verification errors
                         }
                     }
                 }
@@ -1016,10 +1032,10 @@ class SvtMainViewModel(
     }
 
     fun sendOwnerAdminVerificationEmail(uiContext: Context) {
-        val user = Firebase.auth.currentUser ?: return
+        val email = SupabaseClientProvider.currentUserEmailOrNull() ?: return
         viewModelScope.launch {
             try {
-                user.sendEmailVerification().await()
+                SupabaseClientProvider.resendVerificationEmail(email)
                 _statusMessage.value = uiContext.getString(R.string.admin_verification_email_sent)
             } catch (e: CancellationException) {
                 throw e
@@ -1030,11 +1046,10 @@ class SvtMainViewModel(
     }
 
     fun refreshAuthAndProfile(uiContext: Context) {
-        val user = Firebase.auth.currentUser ?: return
+        SupabaseClientProvider.currentUserOrNull() ?: return
         viewModelScope.launch {
             try {
-                user.reload().await()
-                user.getIdToken(true).await()
+                SupabaseClientProvider.refreshSession()
                 _authReloadTick.value += 1
                 _profileRetryTrigger.value += 1
                 _statusMessage.value = uiContext.getString(R.string.teacher_status_refreshed)
@@ -1074,7 +1089,7 @@ class SvtMainViewModel(
         newPassword: String,
         onResult: (Boolean, String?) -> Unit = { _, _ -> }
     ) {
-        val user = Firebase.auth.currentUser
+        val user = SupabaseClientProvider.currentUserOrNull()
         if (user == null) {
             onResult(false, uiContext.getString(R.string.auth_error_generic))
             return
@@ -1083,31 +1098,34 @@ class SvtMainViewModel(
             try {
                 val userEmail = user.email
                 if (!currentPassword.isNullOrBlank() && !userEmail.isNullOrBlank()) {
-                    val cred = EmailAuthProvider.getCredential(userEmail, currentPassword)
-                    user.reauthenticate(cred).await()
+                    SupabaseClientProvider.verifyCurrentPassword(userEmail, currentPassword)
                 }
-                user.updatePassword(newPassword).await()
+                SupabaseClientProvider.updatePassword(newPassword)
                 repository.markPasswordChanged(mustChange = false)
-                BiometricAuthHelper.updatePasswordIfSaved(uiContext, user.uid, newPassword)
+                BiometricAuthHelper.updatePasswordIfSaved(uiContext, user.id, newPassword)
                 val okMsg = uiContext.getString(R.string.password_changed_success)
                 _statusMessage.value = okMsg
                 onResult(true, null)
             } catch (e: CancellationException) {
                 throw e
-            } catch (_: FirebaseAuthRecentLoginRequiredException) {
-                val msg = uiContext.getString(R.string.password_reauth_required)
-                _actionError.value = msg
-                onResult(false, msg)
-            } catch (_: FirebaseAuthInvalidCredentialsException) {
-                val msg = uiContext.getString(R.string.password_current_incorrect)
-                onResult(false, msg)
-            } catch (_: FirebaseAuthInvalidUserException) {
-                val msg = uiContext.getString(R.string.password_current_incorrect)
+            } catch (e: AuthRestException) {
+                val raw = "${e.errorDescription} ${e.message.orEmpty()}"
+                val msg = when {
+                    e.isInvalidCredentialsError() -> {
+                        uiContext.getString(R.string.password_current_incorrect)
+                    }
+                    e.statusCode == 401 || raw.contains("reauth", ignoreCase = true) -> {
+                        val reauthMsg = uiContext.getString(R.string.password_reauth_required)
+                        _actionError.value = reauthMsg
+                        reauthMsg
+                    }
+                    else -> mapFirebaseAuthError(uiContext, e)
+                }
                 onResult(false, msg)
             } catch (e: Exception) {
                 val raw = e.localizedMessage.orEmpty()
                 val msg = if (raw.contains("credential", ignoreCase = true) ||
-                    raw.contains("INVALID_LOGIN_CREDENTIALS", ignoreCase = true)
+                    raw.contains("invalid login", ignoreCase = true)
                 ) {
                     uiContext.getString(R.string.password_current_incorrect)
                 } else {
@@ -1124,7 +1142,7 @@ class SvtMainViewModel(
         recoveryEmail: String = "",
         onResult: (ok: Boolean, provisionalPassword: String?, sentResetEmail: String?, error: String?) -> Unit
     ) {
-        val user = Firebase.auth.currentUser
+        val user = SupabaseClientProvider.currentUserOrNull()
         if (user == null) {
             onResult(false, null, null, uiContext.getString(R.string.auth_error_generic))
             return
@@ -1132,7 +1150,7 @@ class SvtMainViewModel(
         viewModelScope.launch {
             val newProvisional = AuthSessionDraft.generateProvisionalPassword()
             try {
-                user.updatePassword(newProvisional).await()
+                SupabaseClientProvider.updatePassword(newProvisional)
                 repository.markPasswordChanged(mustChange = true)
                 val phoneLabel = registeredPhone.trim().ifBlank { "-" }
                 NotificationHelper.showBadgeOrAlertNotification(
@@ -1148,7 +1166,7 @@ class SvtMainViewModel(
                 onResult(true, newProvisional, null, null)
             } catch (e: CancellationException) {
                 throw e
-            } catch (_: FirebaseAuthRecentLoginRequiredException) {
+            } catch (e: Exception) {
                 val authEmail = user.email.orEmpty()
                 val targetEmail = when {
                     authEmail.isNotBlank() && !authEmail.endsWith("@student.bioterre.svt", ignoreCase = true) -> authEmail
@@ -1156,28 +1174,18 @@ class SvtMainViewModel(
                         android.util.Patterns.EMAIL_ADDRESS.matcher(recoveryEmail.trim()).matches() -> recoveryEmail.trim()
                     else -> ""
                 }
-                if (targetEmail.isNotBlank()) {
+                if (targetEmail.isNotBlank() && e is AuthRestException && e.statusCode == 401) {
                     try {
-                        Firebase.auth.sendPasswordResetEmail(targetEmail).await()
+                        SupabaseClientProvider.sendPasswordReset(targetEmail)
                         onResult(true, null, targetEmail, null)
                     } catch (mailEx: Exception) {
-                        onResult(
-                            false,
-                            null,
-                            null,
-                            mapFirebaseAuthError(uiContext, mailEx)
-                        )
+                        onResult(false, null, null, mapFirebaseAuthError(uiContext, mailEx))
                     }
-                } else {
+                } else if (targetEmail.isBlank() && e is AuthRestException && e.statusCode == 401) {
                     onResult(false, null, null, uiContext.getString(R.string.password_forgot_reauth_student))
+                } else {
+                    onResult(false, null, null, mapFirebaseAuthError(uiContext, e))
                 }
-            } catch (e: Exception) {
-                onResult(
-                    false,
-                    null,
-                    null,
-                    mapFirebaseAuthError(uiContext, e)
-                )
             }
         }
     }
@@ -1189,8 +1197,8 @@ class SvtMainViewModel(
     ) {
         viewModelScope.launch {
             val newProvisional = AuthSessionDraft.generateProvisionalPassword()
-            val provisionerAuth = try {
-                AuthSessionDraft.getProvisionerAuth(uiContext)
+            val provClient = try {
+                SupabaseClientProvider.createEphemeralProvisionerClient()
             } catch (e: Exception) {
                 onResult(false, null, e.localizedMessage)
                 return@launch
@@ -1203,23 +1211,33 @@ class SvtMainViewModel(
                     onResult(false, null, uiContext.getString(R.string.teacher_reset_student_already_changed))
                     return@launch
                 }
-                val signInRes = provisionerAuth.signInWithEmailAndPassword(authEmail, oldPassword).await()
-                val studentUser = signInRes.user
+                provClient.auth.signInWith(Email) {
+                    email = authEmail
+                    password = oldPassword
+                }
+                val studentUser = provClient.auth.currentUserOrNull()
                 if (studentUser == null) {
                     onResult(false, null, uiContext.getString(R.string.auth_error_generic))
                     return@launch
                 }
-                studentUser.updatePassword(newProvisional).await()
+                provClient.auth.updateUser {
+                    password = newProvisional
+                }
                 repository.updateRosterProvisionalPassword(rosterStudent.id, newProvisional)
                 onResult(true, newProvisional, null)
             } catch (e: CancellationException) {
                 throw e
-            } catch (_: FirebaseAuthInvalidCredentialsException) {
-                onResult(false, null, uiContext.getString(R.string.teacher_reset_student_already_changed))
+            } catch (e: AuthRestException) {
+                if (e.isInvalidCredentialsError()) {
+                    onResult(false, null, uiContext.getString(R.string.teacher_reset_student_already_changed))
+                } else {
+                    onResult(false, null, mapFirebaseAuthError(uiContext, e))
+                }
             } catch (e: Exception) {
                 onResult(false, null, mapFirebaseAuthError(uiContext, e))
             } finally {
-                runCatching { provisionerAuth.signOut() }
+                runCatching { provClient.auth.signOut() }
+                runCatching { provClient.close() }
             }
         }
     }
@@ -1236,7 +1254,7 @@ class SvtMainViewModel(
         }
         viewModelScope.launch {
             try {
-                Firebase.auth.sendPasswordResetEmail(cleanEmail).await()
+                SupabaseClientProvider.sendPasswordReset(cleanEmail)
                 val phone = teacher.phoneNumber.trim()
                 if (phone.isNotBlank()) {
                     val smsBody = uiContext.getString(
@@ -1614,8 +1632,8 @@ class SvtMainViewModel(
         if (rows.isEmpty()) return
         viewModelScope.launch {
             _isImportingRoster.value = true
-            val provisionerAuth = try {
-                AuthSessionDraft.getProvisionerAuth(uiContext)
+            val provClient = try {
+                SupabaseClientProvider.createEphemeralProvisionerClient()
             } catch (e: Exception) {
                 _isImportingRoster.value = false
                 _actionError.value = e.localizedMessage
@@ -1639,22 +1657,36 @@ class SvtMainViewModel(
                     var studentUid = existing?.studentUid.orEmpty()
                     if (studentUid.isBlank()) {
                         try {
-                            val res = provisionerAuth.createUserWithEmailAndPassword(authEmail, password).await()
-                            studentUid = res.user?.uid.orEmpty()
-                        } catch (_: FirebaseAuthUserCollisionException) {
-                            val signInRes = runCatching {
-                                provisionerAuth.signInWithEmailAndPassword(authEmail, password).await()
-                            }.getOrNull()
-                            studentUid = signInRes?.user?.uid ?: studentUid
-                        } catch (authEx: FirebaseAuthException) {
-                            if (authEx.errorCode == "ERROR_OPERATION_NOT_ALLOWED" ||
-                                authEx.message?.contains("OPERATION_NOT_ALLOWED", ignoreCase = true) == true ||
-                                authEx.message?.contains("PASSWORD_LOGIN_DISABLED", ignoreCase = true) == true
-                            ) {
-                                _actionError.value = uiContext.getString(R.string.auth_error_email_disabled)
-                                return@launch
+                            val createdUser = provClient.auth.signUpWith(Email) {
+                                email = authEmail
+                                this.password = password
+                                data = buildJsonObject {
+                                    put("full_name", row.fullName.trim())
+                                }
                             }
-                            throw authEx
+                            studentUid = (createdUser?.id ?: provClient.auth.currentUserOrNull()?.id).orEmpty()
+                        } catch (authEx: AuthRestException) {
+                            val code = authEx.normalizedAuthCode()
+                            val msg = "${authEx.errorDescription} ${authEx.message.orEmpty()}"
+                            when {
+                                authEx.isUserAlreadyExistsError() -> {
+                                    val signedIn = runCatching {
+                                        provClient.auth.signInWith(Email) {
+                                            email = authEmail
+                                            this.password = password
+                                        }
+                                        provClient.auth.currentUserOrNull()
+                                    }.getOrNull()
+                                    studentUid = signedIn?.id ?: studentUid
+                                }
+                                code == "signupdisabled" ||
+                                    code == "emailproviderdisabled" ||
+                                    msg.contains("Signups not allowed", ignoreCase = true) -> {
+                                    _actionError.value = uiContext.getString(R.string.auth_error_email_disabled)
+                                    return@launch
+                                }
+                                else -> throw authEx
+                            }
                         }
                     }
 
@@ -1686,7 +1718,8 @@ class SvtMainViewModel(
                     uiContext.getString(R.string.excel_read_error)
                 )
             } finally {
-                runCatching { provisionerAuth.signOut() }
+                runCatching { provClient.auth.signOut() }
+                runCatching { provClient.close() }
                 _isImportingRoster.value = false
             }
         }
@@ -1958,23 +1991,22 @@ class SvtMainViewModel(
 
     private fun isPermanentOfflineSyncFailure(error: Throwable): Boolean {
         if (isPermissionDeniedError(error)) return true
-        val fsCode = generateSequence(error) { it.cause }
-            .filterIsInstance<FirebaseFirestoreException>()
-            .firstOrNull()?.code
-        return fsCode == FirebaseFirestoreException.Code.INVALID_ARGUMENT ||
-            fsCode == FirebaseFirestoreException.Code.NOT_FOUND ||
-            fsCode == FirebaseFirestoreException.Code.ALREADY_EXISTS ||
-            fsCode == FirebaseFirestoreException.Code.FAILED_PRECONDITION
+        val pgErr = generateSequence(error) { it.cause }
+            .filterIsInstance<PostgrestRestException>()
+            .firstOrNull() ?: return false
+        val code = pgErr.code.orEmpty()
+        return (pgErr.statusCode in 400..499 && pgErr.statusCode != 408 && pgErr.statusCode != 429) ||
+            code in setOf("23505", "23503", "22P02", "42501")
     }
 
     fun syncPendingOfflineData(uiContext: Context) {
         if (!isOnline.value || _sessionEnded.value) return
-        if (Firebase.auth.currentUser?.uid != currentUserId) return
+        if (SupabaseClientProvider.currentUserIdOrNull() != currentUserId) return
         if (studentEnrollment.value?.status != "approved") return
         viewModelScope.launch {
             syncMutex.withLock {
                 if (!isOnline.value || _sessionEnded.value) return@withLock
-                if (Firebase.auth.currentUser?.uid != currentUserId) return@withLock
+                if (SupabaseClientProvider.currentUserIdOrNull() != currentUserId) return@withLock
                 if (studentEnrollment.value?.status != "approved") return@withLock
                 val attemptsToSync = offlineStorage.pendingAttempts.value
                 val trackingsToSync = offlineStorage.pendingVideoTrackings.value

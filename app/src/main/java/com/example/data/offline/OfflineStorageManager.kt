@@ -8,20 +8,22 @@ import android.os.Environment
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
+import com.example.core.SupabaseClientProvider
+import com.example.data.model.Announcement
 import com.example.data.model.CourseResource
+import com.example.data.model.CustomGlossaryEntry
 import com.example.data.model.QuestionAnswerRecord
 import com.example.data.model.Quiz
 import com.example.data.model.QuizAttempt
 import com.example.data.model.QuizQuestion
+import com.example.data.model.SvtTimestamp
 import com.example.data.model.VideoTracking
-import com.google.firebase.Timestamp
-import com.google.firebase.firestore.FirebaseFirestore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.encodeToString
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -105,8 +107,8 @@ data class PendingQuizAttempt(
         maxScore = maxScore,
         totalDurationSeconds = totalDurationSeconds,
         answers = answers,
-        completedAt = Timestamp(Date(createdAtMillis)),
-        createdAt = Timestamp(Date(createdAtMillis))
+        completedAt = SvtTimestamp(Date(createdAtMillis)),
+        createdAt = SvtTimestamp(Date(createdAtMillis))
     )
 }
 
@@ -145,8 +147,7 @@ data class PendingVideoTracking(
 
 class OfflineStorageManager(
     context: Context,
-    private val userId: String,
-    private val firestore: FirebaseFirestore? = null
+    private val userId: String
 ) {
     private val appContext = context.applicationContext
     private val safeUserDirName = userId.replace(Regex("[^a-zA-Z0-9_-]"), "_").ifBlank { "default" }
@@ -157,6 +158,12 @@ class OfflineStorageManager(
     private val quizzesIndexFile = File(baseDir, "quizzes_index.json")
     private val pendingAttemptsFile = File(baseDir, "pending_attempts.json")
     private val pendingVideoFile = File(baseDir, "pending_video_tracking.json")
+
+    // Persistent offline catalog caches (courses, QCM, announcements, glossary)
+    private val cachedQuizzesFile = File(baseDir, "cached_student_quizzes.json")
+    private val cachedResourcesFile = File(baseDir, "cached_student_resources.json")
+    private val cachedAnnouncementsFile = File(baseDir, "cached_student_announcements.json")
+    private val cachedGlossaryFile = File(baseDir, "cached_student_glossary.json")
 
     private val lock = Any()
 
@@ -175,6 +182,18 @@ class OfflineStorageManager(
     private val _downloadingProgress = MutableStateFlow<Map<String, Float>>(emptyMap())
     val downloadingProgress: StateFlow<Map<String, Float>> = _downloadingProgress.asStateFlow()
 
+    private val _cachedStudentQuizzes = MutableStateFlow<List<Quiz>>(emptyList())
+    val cachedStudentQuizzes: StateFlow<List<Quiz>> = _cachedStudentQuizzes.asStateFlow()
+
+    private val _cachedStudentResources = MutableStateFlow<List<CourseResource>>(emptyList())
+    val cachedStudentResources: StateFlow<List<CourseResource>> = _cachedStudentResources.asStateFlow()
+
+    private val _cachedStudentAnnouncements = MutableStateFlow<List<Announcement>>(emptyList())
+    val cachedStudentAnnouncements: StateFlow<List<Announcement>> = _cachedStudentAnnouncements.asStateFlow()
+
+    private val _cachedStudentGlossary = MutableStateFlow<List<CustomGlossaryEntry>>(emptyList())
+    val cachedStudentGlossary: StateFlow<List<CustomGlossaryEntry>> = _cachedStudentGlossary.asStateFlow()
+
     init {
         loadAllFromDisk()
     }
@@ -185,6 +204,51 @@ class OfflineStorageManager(
             _downloadedQuizzes.value = readDownloadedQuizzes()
             _pendingAttempts.value = readPendingAttempts()
             _pendingVideoTrackings.value = readPendingVideoTrackings()
+            _cachedStudentQuizzes.value = readSerializedList(cachedQuizzesFile)
+            _cachedStudentResources.value = readSerializedList(cachedResourcesFile)
+            _cachedStudentAnnouncements.value = readSerializedList(cachedAnnouncementsFile)
+            _cachedStudentGlossary.value = readSerializedList(cachedGlossaryFile)
+        }
+    }
+
+    fun saveCachedStudentQuizzes(items: List<Quiz>) {
+        synchronized(lock) {
+            _cachedStudentQuizzes.value = items
+            writeSerializedList(cachedQuizzesFile, items)
+        }
+    }
+
+    fun saveCachedStudentResources(items: List<CourseResource>) {
+        synchronized(lock) {
+            _cachedStudentResources.value = items
+            writeSerializedList(cachedResourcesFile, items)
+        }
+    }
+
+    fun saveCachedStudentAnnouncements(items: List<Announcement>) {
+        synchronized(lock) {
+            _cachedStudentAnnouncements.value = items
+            writeSerializedList(cachedAnnouncementsFile, items)
+        }
+    }
+
+    fun saveCachedStudentGlossary(items: List<CustomGlossaryEntry>) {
+        synchronized(lock) {
+            _cachedStudentGlossary.value = items
+            writeSerializedList(cachedGlossaryFile, items)
+        }
+    }
+
+    private inline fun <reified T> readSerializedList(file: File): List<T> {
+        if (!file.exists()) return emptyList()
+        return runCatching {
+            SupabaseClientProvider.json.decodeFromString<List<T>>(file.readText())
+        }.getOrDefault(emptyList())
+    }
+
+    private inline fun <reified T> writeSerializedList(file: File, items: List<T>) {
+        runCatching {
+            file.writeText(SupabaseClientProvider.json.encodeToString(items))
         }
     }
 
@@ -217,16 +281,7 @@ class OfflineStorageManager(
                 val uri = Uri.parse(normalizedUrl)
                 when (uri.scheme?.lowercase(Locale.US)) {
                     FIRESTORE_CHUNK_SCHEME -> {
-                        val chunkResourceId = parseChunkResourceId(normalizedUrl)
-                            ?: throw IllegalArgumentException("Invalid Firestore chunk URI: $normalizedUrl")
-                        downloadFirestoreChunks(
-                            chunkResourceId = chunkResourceId,
-                            classId = resource.classId,
-                            teacherId = resource.teacherId,
-                            target = tempFile
-                        ) { fraction ->
-                            _downloadingProgress.value = _downloadingProgress.value + (resource.id to fraction.coerceIn(0.05f, 0.99f))
-                        }
+                        throw LocalUriUnavailableException("Legacy Firestore chunk resource is unavailable after Supabase migration ($normalizedUrl)")
                     }
                     "https" -> {
                         downloadHttpFile(normalizedUrl, tempFile) { fraction ->
@@ -516,46 +571,6 @@ class OfflineStorageManager(
         }
     }
 
-    private suspend fun downloadFirestoreChunks(
-        chunkResourceId: String,
-        classId: String,
-        teacherId: String,
-        target: File,
-        onProgress: (Float) -> Unit
-    ) {
-        val db = firestore ?: throw IllegalStateException("Firestore instance missing for chunk download")
-        var query = db.collection("resource_chunks")
-            .whereEqualTo("resourceId", chunkResourceId)
-        if (teacherId.isNotBlank() && userId == teacherId) {
-            query = query.whereEqualTo("teacherId", userId)
-        } else if (classId.isNotBlank()) {
-            query = query.whereEqualTo("classId", classId)
-        } else {
-            throw LocalUriUnavailableException("Missing classId or teacher ownership for chunk download ($chunkResourceId)")
-        }
-        val snap = query
-            .get()
-            .await()
-        if (snap.isEmpty) {
-            throw LocalUriUnavailableException("Resource file chunks not found on server ($chunkResourceId)")
-        }
-        val sortedDocs = snap.documents.sortedBy { it.getLong("chunkIndex") ?: 0L }
-        val expectedTotal = sortedDocs.firstOrNull()?.getLong("totalChunks")?.toInt() ?: sortedDocs.size
-        if (sortedDocs.size < expectedTotal) {
-            throw IllegalStateException("Incomplete resource file (${sortedDocs.size}/$expectedTotal parts)")
-        }
-        FileOutputStream(target).use { output ->
-            sortedDocs.forEachIndexed { index, doc ->
-                val bytes = doc.getBlob("data")?.toBytes()
-                    ?: throw IllegalStateException("Corrupt chunk $index for $chunkResourceId")
-                output.write(bytes)
-                onProgress(((index + 1).toFloat() / sortedDocs.size.toFloat()).coerceIn(0.05f, 0.99f))
-            }
-            output.flush()
-        }
-        onProgress(1f)
-    }
-
     private fun copyUriFile(uri: Uri, target: File, onProgress: (Float) -> Unit) {
         val input = try {
             appContext.contentResolver.openInputStream(uri)
@@ -760,9 +775,6 @@ class OfflineStorageManager(
         }
     }
 
-    // ---------------------------------------------------------
-    // JSON Serialization Helpers (zero reflection / zero extra deps)
-    // ---------------------------------------------------------
     private fun readDownloadedResources(): Map<String, DownloadedResource> {
         if (!resourcesIndexFile.exists()) return emptyMap()
         return try {

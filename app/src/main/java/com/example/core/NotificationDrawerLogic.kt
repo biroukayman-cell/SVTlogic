@@ -1,9 +1,8 @@
 package com.example.core
 
 import com.example.data.model.StudentNotification
-import com.google.firebase.Timestamp
+import com.example.data.model.SvtTimestamp
 import java.text.SimpleDateFormat
-import java.util.Date
 import java.util.Locale
 
 enum class NotificationSortMode {
@@ -62,12 +61,12 @@ object NotificationDrawerLogic {
             .toSet()
     }
 
-    fun formatTimestamp(timestamp: Timestamp?): String {
+    fun formatTimestamp(timestamp: SvtTimestamp?): String {
         val date = timestamp?.toDate() ?: return ""
         return SimpleDateFormat("dd/MM HH:mm", Locale.getDefault()).format(date)
     }
 
-    private fun timestampNanos(timestamp: Timestamp?): Long {
+    private fun timestampNanos(timestamp: SvtTimestamp?): Long {
         if (timestamp == null) return 0L
         return timestamp.seconds * 1_000_000_000L + timestamp.nanoseconds.toLong()
     }

@@ -4,10 +4,8 @@ import android.content.Context
 import android.util.Log
 import com.example.BuildConfig
 import com.example.R
-import com.google.firebase.auth.FirebaseAuth
-import com.google.firebase.firestore.FirebaseFirestoreException
+import io.github.jan.supabase.postgrest.exception.PostgrestRestException
 import kotlinx.coroutines.CancellationException
-import org.json.JSONArray
 import org.json.JSONObject
 
 enum class OperationType(val value: String) {
@@ -22,11 +20,6 @@ enum class OperationType(val value: String) {
 fun isQuotaExceededError(error: Throwable?): Boolean {
     if (error == null) return false
     return generateSequence(error) { it.cause }.any { cause ->
-        if (cause is FirebaseFirestoreException &&
-            cause.code == FirebaseFirestoreException.Code.RESOURCE_EXHAUSTED
-        ) {
-            return@any true
-        }
         val msg = cause.message.orEmpty()
         msg.contains("RESOURCE_EXHAUSTED", ignoreCase = true) ||
             msg.contains("Quota exceeded", ignoreCase = true) ||
@@ -36,21 +29,29 @@ fun isQuotaExceededError(error: Throwable?): Boolean {
             msg.contains("Too many requests", ignoreCase = true) ||
             msg.contains("Too many attempts", ignoreCase = true) ||
             msg.contains("HTTP 429", ignoreCase = true) ||
-            msg.contains("429 Too Many Requests", ignoreCase = true)
+            msg.contains("429 Too Many Requests", ignoreCase = true) ||
+            msg.contains("over_request_rate_limit", ignoreCase = true)
     }
 }
 
 fun isPermissionDeniedError(error: Throwable?): Boolean {
     if (error == null) return false
     return generateSequence(error) { it.cause }.any { cause ->
-        if (cause is FirebaseFirestoreException &&
-            cause.code == FirebaseFirestoreException.Code.PERMISSION_DENIED
-        ) {
-            return@any true
+        if (cause is PostgrestRestException) {
+            val code = cause.code.orEmpty()
+            if (code == "42501" || cause.statusCode == 401 || cause.statusCode == 403) {
+                return@any true
+            }
         }
         val msg = cause.message.orEmpty()
         msg.contains("PERMISSION_DENIED", ignoreCase = true) ||
-            msg.contains("Missing or insufficient permissions", ignoreCase = true)
+            msg.contains("Missing or insufficient permissions", ignoreCase = true) ||
+            msg.contains("row-level security", ignoreCase = true) ||
+            msg.contains("42501", ignoreCase = true) ||
+            msg.contains("permission denied", ignoreCase = true) ||
+            msg.contains("JWT expired", ignoreCase = true) ||
+            msg.contains("HTTP 401", ignoreCase = true) ||
+            msg.contains("HTTP 403", ignoreCase = true)
     }
 }
 
@@ -103,29 +104,16 @@ fun handleFirestoreError(
     path: String?
 ): String {
     val causes = generateSequence(exception) { it.cause }
-    val rootError = causes.firstOrNull { it is FirebaseFirestoreException }
+    val rootError = causes.firstOrNull { it is PostgrestRestException }
         ?: causes.firstOrNull { it !is CancellationException }
         ?: exception
 
-    val currentUser = try {
-        FirebaseAuth.getInstance().currentUser
-    } catch (_: Exception) {
-        null
-    }
-
-    val providerInfoList = currentUser?.providerData?.map { provider ->
-        JSONObject().apply {
-            put("providerId", provider.providerId)
-            put("email", maskEmailForLogs(provider.email))
-        }
-    } ?: emptyList()
+    val currentUser = SupabaseClientProvider.currentUserOrNull()
 
     val authInfoJson = JSONObject().apply {
-        put("userId", currentUser?.uid?.take(8)?.plus("…"))
+        put("userId", currentUser?.id?.take(8)?.plus("…"))
         put("email", maskEmailForLogs(currentUser?.email))
-        put("emailVerified", currentUser?.isEmailVerified)
-        put("tenantId", currentUser?.tenantId)
-        put("providerInfo", JSONArray(providerInfoList))
+        put("emailVerified", SupabaseClientProvider.isCurrentEmailVerified())
     }
 
     val errorInfoJson = JSONObject().apply {
@@ -139,9 +127,9 @@ fun handleFirestoreError(
 
     val jsonString = errorInfoJson.toString()
     if (BuildConfig.DEBUG) {
-        Log.e("FirestoreError", "Firestore Error: $jsonString")
+        Log.e("SupabaseError", "Supabase Error: $jsonString")
     } else {
-        Log.e("FirestoreError", "Firestore ${operationType.value} failed on ${path ?: "unknown"}")
+        Log.e("SupabaseError", "Supabase ${operationType.value} failed on ${path ?: "unknown"}")
     }
     return jsonString
 }

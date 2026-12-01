@@ -68,6 +68,7 @@ import com.example.core.NetworkConnectivityObserver
 import com.example.core.NotificationHelper
 import com.example.core.NotificationSyncScheduler
 import com.example.core.SecurityLockManager
+import com.example.core.SupabaseClientProvider
 import com.example.core.ThemeConfig
 import com.example.core.ThemePreferences
 import com.example.core.configureAppCheck
@@ -89,27 +90,8 @@ import com.example.ui.screens.signOutUser
 import com.example.ui.theme.BioTerreTheme
 import com.example.ui.viewmodel.ProfileGateState
 import com.example.ui.viewmodel.SvtMainViewModel
-import com.google.firebase.Firebase
-import com.google.firebase.FirebaseApp
-import com.google.firebase.auth.FirebaseAuth
-import com.google.firebase.auth.FirebaseUser
-import com.google.firebase.auth.auth
-import com.google.firebase.firestore.FirebaseFirestore
-import com.google.firebase.firestore.firestoreSettings
-import com.google.firebase.firestore.persistentCacheSettings
-import kotlinx.coroutines.channels.awaitClose
-import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.callbackFlow
+import io.github.jan.supabase.auth.user.UserInfo
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.tasks.await
-
-internal fun FirebaseAuth.authStateFlow(): Flow<FirebaseUser?> = callbackFlow {
-    val listener = FirebaseAuth.AuthStateListener { auth ->
-        trySend(auth.currentUser)
-    }
-    addAuthStateListener(listener)
-    awaitClose { removeAuthStateListener(listener) }
-}
 
 class MainActivity : FragmentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -148,12 +130,11 @@ class MainActivity : FragmentActivity() {
                             modifier = Modifier.fillMaxSize(),
                             color = Color.Transparent
                         ) {
-                            val isFirebaseInitialized = remember {
-                                FirebaseApp.getApps(activityContext).isNotEmpty() ||
-                                    FirebaseApp.initializeApp(activityContext) != null
+                            val isSupabaseConfigured = remember {
+                                SupabaseClientProvider.isConfigured
                             }
-                            if (!isFirebaseInitialized) {
-                                MissingFirebaseConfigScreen()
+                            if (!isSupabaseConfigured) {
+                                MissingSupabaseConfigScreen()
                             } else {
                                 AppNavigation(
                                     activityContext = activityContext,
@@ -179,8 +160,8 @@ class MainActivity : FragmentActivity() {
     override fun onStop() {
         super.onStop()
         if (!isChangingConfigurations &&
-            FirebaseApp.getApps(this).isNotEmpty() &&
-            Firebase.auth.currentUser != null
+            SupabaseClientProvider.isConfigured &&
+            SupabaseClientProvider.currentUserOrNull() != null
         ) {
             NotificationSyncScheduler.scheduleBackgroundCheckOnLeave(this)
         }
@@ -188,7 +169,7 @@ class MainActivity : FragmentActivity() {
 }
 
 @Composable
-private fun MissingFirebaseConfigScreen() {
+private fun MissingSupabaseConfigScreen() {
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -229,14 +210,14 @@ fun AppNavigation(
     currentLanguage: AppLanguage,
     onLanguageSelected: (AppLanguage) -> Unit,
     currentTheme: ThemeConfig,
-    onThemeChanged: (ThemeConfig) -> Unit,
-    auth: FirebaseAuth = Firebase.auth
+    onThemeChanged: (ThemeConfig) -> Unit
 ) {
-    val currentUser by auth.authStateFlow().collectAsStateWithLifecycle(initialValue = auth.currentUser)
+    val currentUser by SupabaseClientProvider.authStateFlow()
+        .collectAsStateWithLifecycle(initialValue = SupabaseClientProvider.currentUserOrNull())
     val user = currentUser
     var isGuestMode by rememberSaveable { mutableStateOf(false) }
 
-    LaunchedEffect(user?.uid) {
+    LaunchedEffect(user?.id) {
         if (user == null) {
             NotificationSyncScheduler.cancelAll(activityContext)
         } else {
@@ -265,7 +246,7 @@ fun AppNavigation(
             )
         }
     } else {
-        key(user.uid) {
+        key(user.id) {
             AuthenticatedSvtFlow(
                 activityContext = activityContext,
                 currentUser = user,
@@ -281,7 +262,7 @@ fun AppNavigation(
 @Composable
 private fun AuthenticatedSvtFlow(
     activityContext: Context,
-    currentUser: FirebaseUser,
+    currentUser: UserInfo,
     currentLanguage: AppLanguage,
     onLanguageSelected: (AppLanguage) -> Unit,
     currentTheme: ThemeConfig,
@@ -289,28 +270,19 @@ private fun AuthenticatedSvtFlow(
 ) {
     val scope = rememberCoroutineScope()
     val viewModel: SvtMainViewModel = viewModel(
-        key = currentUser.uid,
+        key = currentUser.id,
         factory = viewModelFactory {
             initializer {
                 val app = checkNotNull(this[APPLICATION_KEY]) {
                     "APPLICATION_KEY missing from CreationExtras"
                 }
-                val databaseId = app.getString(R.string.firestore_database_id)
-                val db = FirebaseFirestore.getInstance(databaseId).apply {
-                    try {
-                        firestoreSettings = firestoreSettings {
-                            setLocalCacheSettings(persistentCacheSettings { })
-                        }
-                    } catch (_: IllegalStateException) {
-                    }
-                }
                 SvtMainViewModel(
                     appContext = app,
-                    repository = SvtRepository(db),
+                    repository = SvtRepository(),
                     aiRepository = SvtAiRepository(),
-                    offlineStorage = OfflineStorageManager(app, currentUser.uid, db),
+                    offlineStorage = OfflineStorageManager(app, currentUser.id),
                     connectivityObserver = NetworkConnectivityObserver(app),
-                    currentUserId = currentUser.uid
+                    currentUserId = currentUser.id
                 )
             }
         }
@@ -328,12 +300,12 @@ private fun AuthenticatedSvtFlow(
     val statusMessage by viewModel.statusMessage.collectAsStateWithLifecycle()
     val localizedUiContext = LocalContext.current
     val invalidCodeMessage = localizedUiContext.getString(R.string.qr_invalid_code)
-    var authDraft by remember(currentUser.uid) { mutableStateOf(AuthSessionDraft.load(activityContext)) }
-    var onboardingLocalError by remember(currentUser.uid) { mutableStateOf<String?>(null) }
-    var autoSetupAttempted by remember(currentUser.uid) { mutableStateOf(false) }
-    var autoJoinAttempted by remember(currentUser.uid) { mutableStateOf(false) }
-    var isSecurityUnlocked by rememberSaveable(currentUser.uid) {
-        mutableStateOf(!SecurityLockManager.isPinEnabled(activityContext, currentUser.uid))
+    var authDraft by remember(currentUser.id) { mutableStateOf(AuthSessionDraft.load(activityContext)) }
+    var onboardingLocalError by remember(currentUser.id) { mutableStateOf<String?>(null) }
+    var autoSetupAttempted by remember(currentUser.id) { mutableStateOf(false) }
+    var autoJoinAttempted by remember(currentUser.id) { mutableStateOf(false) }
+    var isSecurityUnlocked by rememberSaveable(currentUser.id) {
+        mutableStateOf(!SecurityLockManager.isPinEnabled(activityContext, currentUser.id))
     }
 
     val onSignOut: () -> Unit = {
@@ -341,11 +313,11 @@ private fun AuthenticatedSvtFlow(
         signOutUser(activityContext, scope)
     }
 
-    if (SecurityLockManager.isPinEnabled(activityContext, currentUser.uid) && !isSecurityUnlocked) {
+    if (SecurityLockManager.isPinEnabled(activityContext, currentUser.id) && !isSecurityUnlocked) {
         val unlockedProfileName = (profileState as? ProfileGateState.Ready)?.profile?.fullName
-            ?: authDraft.fullName.ifBlank { currentUser.displayName.orEmpty() }
+            ?: authDraft.fullName.ifBlank { SupabaseClientProvider.displayNameForUser(currentUser) }
         SecurityPinLockScreen(
-            userId = currentUser.uid,
+            userId = currentUser.id,
             userName = unlockedProfileName,
             onUnlocked = { isSecurityUnlocked = true },
             onSignOut = onSignOut
@@ -369,8 +341,8 @@ private fun AuthenticatedSvtFlow(
             var mustChange = role == "student"
             if (!newPassword.isNullOrBlank()) {
                 try {
-                    currentUser.updatePassword(newPassword).await()
-                    BiometricAuthHelper.updatePasswordIfSaved(activityContext, currentUser.uid, newPassword)
+                    SupabaseClientProvider.updatePassword(newPassword)
+                    BiometricAuthHelper.updatePasswordIfSaved(activityContext, currentUser.id, newPassword)
                     mustChange = false
                 } catch (e: Exception) {
                     onboardingLocalError = e.localizedMessage
@@ -416,7 +388,7 @@ private fun AuthenticatedSvtFlow(
                 !autoSetupAttempted
 
             if (canAutoEnrollByQr || canAutoSetupTeacher || isSettingUpProfile) {
-                LaunchedEffect(currentUser.uid, canAutoEnrollByQr, canAutoSetupTeacher) {
+                LaunchedEffect(currentUser.id, canAutoEnrollByQr, canAutoSetupTeacher) {
                     if (canAutoEnrollByQr) {
                         autoSetupAttempted = true
                         viewModel.setupProfile(
@@ -487,7 +459,7 @@ private fun AuthenticatedSvtFlow(
                     } else ""
                 }
                 AccountSetupScreen(
-                    defaultName = authDraft.fullName.ifBlank { currentUser.displayName.orEmpty() },
+                    defaultName = authDraft.fullName.ifBlank { SupabaseClientProvider.displayNameForUser(currentUser) },
                     defaultRole = authDraft.role,
                     defaultMassar = authDraft.massarNumber,
                     defaultEmail = resolvedDefaultEmail,
@@ -552,7 +524,7 @@ private fun AuthenticatedSvtFlow(
                     enrollment == null -> {
                         val pendingToken = authDraft.pendingClassQrToken
                         if (pendingToken.isNotBlank() && !autoJoinAttempted) {
-                            LaunchedEffect(currentUser.uid, pendingToken) {
+                            LaunchedEffect(currentUser.id, pendingToken) {
                                 autoJoinAttempted = true
                                 viewModel.joinClassByQrToken(
                                     qrToken = pendingToken,
@@ -620,7 +592,7 @@ private fun AuthenticatedSvtFlow(
                     else -> {
                         MainDashboardScreen(
                             profile = profile,
-                            currentUserId = currentUser.uid,
+                            currentUserId = currentUser.id,
                             viewModel = viewModel,
                             currentLanguage = currentLanguage,
                             onLanguageSelected = onLanguageSelected,
@@ -650,7 +622,7 @@ private fun AuthenticatedSvtFlow(
                     TeacherPendingApprovalScreen(
                         profile = profile,
                         isOwnerAdminEmail = isOwnerAdminEmail,
-                        isEmailVerified = currentUser.isEmailVerified,
+                        isEmailVerified = SupabaseClientProvider.isCurrentEmailVerified(),
                         currentLanguage = currentLanguage,
                         onLanguageSelected = onLanguageSelected,
                         onSendAdminVerification = {
@@ -664,7 +636,7 @@ private fun AuthenticatedSvtFlow(
                 } else {
                     MainDashboardScreen(
                         profile = profile,
-                        currentUserId = currentUser.uid,
+                        currentUserId = currentUser.id,
                         viewModel = viewModel,
                         currentLanguage = currentLanguage,
                         onLanguageSelected = onLanguageSelected,

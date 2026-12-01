@@ -296,8 +296,8 @@
     <string name="teacher_mark_downloadable">السماح بالتحميل دون اتصال</string>
     <string name="teacher_downloadable_on">قابل للتحميل</string>
     <string name="teacher_downloadable_off">متاح عبر الإنترنت فقط</string>
-    <string name="firebase_missing_config_title">إعدادات Firebase مفقودة</string>
-    <string name="firebase_missing_config_body">نسخة التطبيق هذه لا تحتوي على ملف google-services.json. يرجى تحميل ملف APK مباشرة من Google AI Studio أو إضافة السر GOOGLE_SERVICES_JSON في GitHub Actions.</string>
+    <string name="firebase_missing_config_title">إعدادات Supabase مفقودة</string>
+    <string name="firebase_missing_config_body">هذا الإصدار لا يحتوي على SUPABASE_URL و SUPABASE_ANON_KEY. أضفهما في لوحة Secrets داخل Google AI Studio ثم أعد البناء.</string>
 
     <!-- الموارد المشتركة والبديل اليدوي وتحديثات التطبيق -->
     <string name="quiz_ai_error_appcheck">يتطلب التوليد بالذكاء الاصطناعي رمز App Check صالحاً في هذا التطبيق (غير متوفر في هذه النسخة). يمكنك إنشاء الاختبار يدوياً أدناه.</string>
@@ -893,16 +893,16 @@
     <string name="svt_tool_neuro_state_no_ca">توقف عند السينابس/التروبونين: نقص Ca²⁺</string>
     <string name="svt_tool_neuro_state_no_atp">تعب عضلي: نقص ATP لدوران رؤوس الميوزين</string>
 
-    <string name="quota_exceeded_error">تم بلوغ الحد اليومي لخادم Firebase حالياً. يُرجى المحاولة لاحقاً أو الترقية لخطة أعلى.</string>
+    <string name="quota_exceeded_error">تم بلوغ الحد المؤقت للخادم حالياً. يُرجى المحاولة بعد قليل.</string>
     <string name="quota_exceeded_ai_error">تم بلوغ الحد اليومي لطلبات الذكاء الاصطناعي. استخدم المعجم دون إنترنت أو أعد المحاولة لاحقاً.</string>
     <string name="permission_denied_error">تم رفض الوصول من الخادم (صلاحيات غير كافية). تحقق من حالة حسابك أو أعد تسجيل الدخول.</string>
     <string name="profile_load_error_title">تعذر تحميل ملفك الشخصي</string>
-    <string name="profile_load_error_body">تعذر جلب ملفك الشخصي من Firebase. تحقق من الاتصال بالإنترنت أو الصلاحيات ثم أعد المحاولة.</string>
+    <string name="profile_load_error_body">تعذر جلب ملفك الشخصي من Supabase. تحقق من الاتصال بالإنترنت أو الصلاحيات ثم أعد المحاولة.</string>
     <string name="profile_load_retry_btn">إعادة المحاولة</string>
     <string name="retry_action">إعادة المحاولة</string>
-    <string name="firestore_sync_warning_banner">توقفت مزامنة Firebase</string>
-    <string name="auth_error_app_check">تم رفض التحقق الأمني Firebase App Check. تحقق من اتصال الإنترنت وخدمات Google Play ثم أعد المحاولة. إذا استمر المشكل، راجع إعدادات App Check أو حصة reCAPTCHA في لوحة تحكم Firebase.</string>
-    <string name="auth_error_quota_exceeded">عدد محاولات كبير أو تم بلوغ حصة المصادقة مؤقتاً على خادم Firebase. انتظر بضع دقائق ثم أعد المحاولة.</string>
+    <string name="firestore_sync_warning_banner">توقفت مزامنة Supabase</string>
+    <string name="auth_error_app_check">تم رفض التحقق الأمني App Check. تحقق من اتصال الإنترنت وخدمات Google Play ثم أعد المحاولة.</string>
+    <string name="auth_error_quota_exceeded">عدد محاولات كبير أو تم بلوغ حد المصادقة مؤقتاً على خادم Supabase. انتظر بضع دقائق ثم أعد المحاولة.</string>
     <string name="auth_mfa_dialog_title">التحقق بخطوتين (2FA)</string>
     <string name="auth_mfa_sms_desc">أدخل رمز التحقق المرسل عبر رسالة نصية إلى الرقم %1$s.</string>
     <string name="auth_mfa_totp_desc">أدخل الرمز المكون من 6 أرقام الظاهر في تطبيق المصادقة (%1$s).</string>
@@ -918,5 +918,6 @@
     <string name="auth_mfa_sms_disabled">إرسال رسالة 2FA النصية معطل أو محظور في Firebase Console (المشروع gen-lang-client-0300039938 → Authentication → Sign-in method → Phone / SMS region policy). يمكنك أيضاً إزالة عامل الهاتف من هذا الحساب في Authentication → Users.</string>
     <string name="auth_mfa_invalid_code">رمز التحقق غير صحيح. تأكد من الأرقام الستة وأعد المحاولة.</string>
     <string name="auth_mfa_session_expired">انتهت صلاحية رمز التحقق أو جلسة 2FA. اطلب رمزاً جديداً أو أعد تسجيل الدخول.</string>
-    <string name="profile_permission_denied_diagnostic">رفض خادم Cloud Firestore الوصول إلى ملفك الشخصي رغم سماح القواعد به: تحقق من إعدادات App Check الخاصة بـ Cloud Firestore في Firebase Console (المشروع gen-lang-client-0300039938) وتأكد من عدم حظر الجهاز، ثم أعد المحاولة.</string>
+    <string name="profile_permission_denied_diagnostic">رفض خادم Supabase (RLS) الوصول إلى ملفك الشخصي. تأكد من تنفيذ ملف supabase_schema.sql وأعد تسجيل الدخول.</string>
+    <string name="auth_email_not_confirmed">البريد الإلكتروني غير مؤكد. تفقد بريدك أو عطّل خيار Confirm email في Supabase Authentication لحسابات مسار.</string>
 </resources>

@@ -177,13 +177,10 @@ import com.example.ui.theme.SvtGoldTertiary
 import com.example.ui.theme.SvtOceanSecondary
 import com.example.ui.theme.SvtSuccess
 import com.example.ui.theme.previewSwatchColors
-import com.google.firebase.Firebase
-import com.google.firebase.auth.EmailAuthProvider
-import com.google.firebase.auth.FirebaseAuthInvalidCredentialsException
-import com.google.firebase.auth.FirebaseAuthInvalidUserException
-import com.google.firebase.auth.auth
+import com.example.core.SupabaseClientProvider
+import com.example.ui.screens.isInvalidCredentialsError
+import io.github.jan.supabase.auth.exception.AuthRestException
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.tasks.await
 import java.util.Locale
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -2060,7 +2057,7 @@ fun ProfileAndBadgesTab(
     if (showEnableBiometricDialog && !isGuestMode) {
         EnableBiometricPasswordDialog(
             onConfirmPassword = { password, onError ->
-                val user = Firebase.auth.currentUser
+                val user = SupabaseClientProvider.currentUserOrNull()
                 val fragmentActivity = context.findFragmentActivity()
                 if (user == null || fragmentActivity == null) {
                     onError(context.getString(R.string.auth_error_generic))
@@ -2077,7 +2074,7 @@ fun ProfileAndBadgesTab(
                                 onError(context.getString(R.string.auth_error_generic))
                                 return@launch
                             }
-                            user.reauthenticate(EmailAuthProvider.getCredential(authEmail, password)).await()
+                            SupabaseClientProvider.verifyCurrentPassword(authEmail, password)
                             BiometricAuthHelper.authenticate(
                                 activity = fragmentActivity,
                                 title = context.getString(R.string.biometric_prompt_title),
@@ -2087,7 +2084,7 @@ fun ProfileAndBadgesTab(
                                     val saved = BiometricAuthHelper.saveCredential(
                                         context,
                                         SavedBiometricCredential(
-                                            userId = user.uid,
+                                            userId = user.id,
                                             role = profile.role.ifBlank { "student" },
                                             displayName = profile.fullName,
                                             identifierLabel = profile.massarNumber.ifBlank { authEmail },
@@ -2111,14 +2108,18 @@ fun ProfileAndBadgesTab(
                                     onError(err ?: context.getString(R.string.cancel))
                                 }
                             )
-                        } catch (e: FirebaseAuthInvalidCredentialsException) {
-                            onError(context.getString(R.string.password_current_incorrect))
-                        } catch (e: FirebaseAuthInvalidUserException) {
-                            onError(context.getString(R.string.password_current_incorrect))
+                        } catch (e: AuthRestException) {
+                            val raw = "${e.errorDescription} ${e.message.orEmpty()}"
+                            val msg = if (e.isInvalidCredentialsError()) {
+                                context.getString(R.string.password_current_incorrect)
+                            } else {
+                                raw.trim().ifBlank { context.getString(R.string.auth_error_generic) }
+                            }
+                            onError(msg)
                         } catch (e: Exception) {
                             val raw = e.localizedMessage.orEmpty()
                             val msg = if (raw.contains("credential", ignoreCase = true) ||
-                                raw.contains("INVALID_LOGIN_CREDENTIALS", ignoreCase = true)
+                                raw.contains("invalid login", ignoreCase = true)
                             ) {
                                 context.getString(R.string.password_current_incorrect)
                             } else {

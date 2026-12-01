@@ -4,9 +4,11 @@ import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
-import com.example.R
 import com.example.core.AppUpdateUrlHelper
+import com.example.core.AuthSessionDraft
 import com.example.core.OperationType
+import com.example.core.SupabaseClientProvider
+import com.example.core.SvtBackgroundNotificationWorker
 import com.example.core.handleFirestoreError
 import com.example.core.isPermissionDeniedError
 import com.example.core.isQuotaExceededError
@@ -27,31 +29,38 @@ import com.example.data.model.QuizQuestion
 import com.example.data.model.RosterStudent
 import com.example.data.model.StudentNotification
 import com.example.data.model.SvtClass
+import com.example.data.model.SvtTimestamp
 import com.example.data.model.UserProfile
 import com.example.data.model.VideoTracking
 import com.example.data.offline.OfflineStorageManager
-import com.google.firebase.Firebase
-import com.google.firebase.Timestamp
-import com.google.firebase.auth.auth
-import com.google.firebase.firestore.Blob
-import com.google.firebase.firestore.DocumentSnapshot.ServerTimestampBehavior
-import com.google.firebase.firestore.FieldValue
-import com.google.firebase.firestore.FirebaseFirestore
-import com.google.firebase.firestore.FirebaseFirestoreException
-import com.google.firebase.firestore.WriteBatch
-import com.google.firebase.firestore.snapshots
+import io.github.jan.supabase.SupabaseClient
+import io.github.jan.supabase.postgrest.exception.PostgrestRestException
+import io.github.jan.supabase.postgrest.postgrest
+import io.github.jan.supabase.realtime.PostgresAction
+import io.github.jan.supabase.realtime.channel
+import io.github.jan.supabase.realtime.postgresChangeFlow
+import io.github.jan.supabase.realtime.realtime
+import io.github.jan.supabase.storage.storage
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.flow
-import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.retryWhen
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.encodeToJsonElement
+import kotlinx.serialization.json.put
 import java.io.ByteArrayOutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -68,119 +77,142 @@ class ResourceReadException(
     cause: Throwable? = null
 ) : IllegalStateException(message, cause)
 
-class SvtRepository(private val db: FirebaseFirestore) {
+class SvtRepository(
+    private val clientProvider: () -> SupabaseClient = { SupabaseClientProvider.client }
+) {
+    private val client: SupabaseClient
+        get() = clientProvider()
 
     private val videoTrackingMutex = Mutex()
 
-    constructor(context: Context) : this(
-        FirebaseFirestore.getInstance(
-            context.applicationContext.getString(R.string.firestore_database_id)
-        )
-    )
-
-    private val auth = Firebase.auth
+    constructor(context: Context) : this({ SupabaseClientProvider.client })
 
     private fun requireUserId(): String {
-        return auth.currentUser?.uid
-            ?: throw IllegalStateException("User must be signed in before accessing Firestore.")
+        return SupabaseClientProvider.currentUserIdOrNull()
+            ?: throw IllegalStateException("User must be signed in before accessing Supabase.")
     }
 
-    private fun <T> Flow<T>.logFirestoreErrors(op: OperationType, path: String, uid: String): Flow<T> {
-        return this.catch { error ->
-            val firestoreError = generateSequence(error) { it.cause }
-                .filterIsInstance<FirebaseFirestoreException>()
-                .firstOrNull()
-            if (firestoreError == null && error is CancellationException) throw error
-            val toLog = firestoreError ?: (error as? Exception)
-            if (toLog != null && auth.currentUser?.uid == uid) {
-                handleFirestoreError(toLog, op, path)
-            }
-            throw error
+    private fun notifyTableChanged(vararg tables: String) {
+        if (tables.isNotEmpty()) {
+            tableInvalidations.tryEmit(tables.toSet())
         }
     }
 
-    private fun <T> Flow<T>.retryTransientFirestoreErrors(): Flow<T> {
-        return this.retryWhen { cause, attempt ->
-            val fsErr = generateSequence(cause) { it.cause }
-                .filterIsInstance<FirebaseFirestoreException>()
-                .firstOrNull()
-            val code = fsErr?.code
-            if (code == FirebaseFirestoreException.Code.RESOURCE_EXHAUSTED) {
-                return@retryWhen false
-            }
-            val isTransient = code == FirebaseFirestoreException.Code.UNAVAILABLE ||
-                code == FirebaseFirestoreException.Code.DEADLINE_EXCEEDED ||
-                code == FirebaseFirestoreException.Code.ABORTED ||
-                (code == FirebaseFirestoreException.Code.PERMISSION_DENIED && attempt < 2L)
-            if (isTransient && attempt < 3L) {
-                delay(650L * (attempt + 1L))
-                true
-            } else {
-                false
-            }
-        }
-    }
-
-    private suspend fun commitWriteOpsChunked(ops: List<(WriteBatch) -> Unit>) {
-        if (ops.isEmpty()) return
-        ops.chunked(FIRESTORE_BATCH_SAFE_LIMIT).forEach { chunk ->
-            val batch = db.batch()
-            chunk.forEach { applyOp -> applyOp(batch) }
-            batch.commit().await()
-        }
-    }
-
-    private suspend fun commitBackfillOpsSafely(
-        updates: List<Pair<com.google.firebase.firestore.DocumentReference, Map<String, Any>>>
-    ) {
-        if (updates.isEmpty()) return
-        updates.chunked(FIRESTORE_BATCH_SAFE_LIMIT).forEach { chunk ->
+    private suspend fun <T> withTransientRetry(
+        op: OperationType,
+        path: String,
+        block: suspend () -> T
+    ): T {
+        var attempt = 0
+        while (true) {
             try {
-                val batch = db.batch()
-                chunk.forEach { (ref, map) -> batch.update(ref, map) }
-                batch.commit().await()
+                return block()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                if (isQuotaExceededError(e)) throw e
-                val fsCode = generateSequence<Throwable>(e) { it.cause }
-                    .filterIsInstance<FirebaseFirestoreException>()
-                    .firstOrNull()?.code
-                val isBatchValidationOrPerm = isPermissionDeniedError(e) ||
-                    fsCode == FirebaseFirestoreException.Code.INVALID_ARGUMENT ||
-                    fsCode == FirebaseFirestoreException.Code.NOT_FOUND
-                if (!isBatchValidationOrPerm) throw e
-                // Legacy invalid docs can reject an entire batch; apply individually so valid docs still update
-                for ((ref, map) in chunk) {
-                    try {
-                        ref.update(map).await()
-                    } catch (singleErr: CancellationException) {
-                        throw singleErr
-                    } catch (singleErr: Exception) {
-                        if (isQuotaExceededError(singleErr)) throw singleErr
+                if (isQuotaExceededError(e)) {
+                    handleFirestoreError(e, op, path)
+                    throw e
+                }
+                val restErr = generateSequence<Throwable>(e) { it.cause }
+                    .filterIsInstance<PostgrestRestException>()
+                    .firstOrNull()
+                val statusCode = restErr?.statusCode
+                val isTransient = statusCode == 408 || statusCode == 502 || statusCode == 503 || statusCode == 504 ||
+                    e is java.io.IOException ||
+                    (isPermissionDeniedError(e) && attempt < 1)
+                if (isTransient && attempt < 2) {
+                    attempt++
+                    delay(450L * attempt)
+                } else {
+                    handleFirestoreError(e, op, path)
+                    throw e
+                }
+            }
+        }
+    }
+
+    private fun <T> observeOnDemandTable(
+        table: String,
+        op: OperationType,
+        path: String,
+        fetcher: suspend () -> T
+    ): Flow<T> = flow {
+        emit(withTransientRetry(op, path, fetcher))
+        tableInvalidations
+            .filter { table in it }
+            .collectLatest {
+                emit(withTransientRetry(op, path, fetcher))
+            }
+    }
+
+    private fun <T> observeRealtimeTable(
+        table: String,
+        channelKey: String,
+        op: OperationType,
+        path: String,
+        fetcher: suspend () -> T
+    ): Flow<T> = channelFlow {
+        send(withTransientRetry(op, path, fetcher))
+
+        val localJob = launch {
+            tableInvalidations
+                .filter { table in it }
+                .collectLatest {
+                    val refreshed = runCatching { withTransientRetry(op, path, fetcher) }.getOrNull()
+                    if (refreshed != null) {
+                        send(refreshed)
+                    }
+                }
+        }
+
+        val channel = client.realtime.channel("svt_${table}_$channelKey")
+        val changesFlow = channel.postgresChangeFlow<PostgresAction>(schema = "public") {
+            this.table = table
+        }
+        val realtimeJob = launch {
+            runCatching {
+                channel.subscribe()
+                changesFlow.collect {
+                    val refreshed = runCatching { withTransientRetry(op, path, fetcher) }.getOrNull()
+                    if (refreshed != null) {
+                        send(refreshed)
                     }
                 }
             }
+        }
+
+        try {
+            kotlinx.coroutines.awaitCancellation()
+        } finally {
+            localJob.cancel()
+            realtimeJob.cancel()
+            withContext(NonCancellable) {
+                runCatching { channel.unsubscribe() }
+                runCatching { client.realtime.removeChannel(channel) }
+            }
+        }
+    }
+
+    private fun toJsonStringArray(values: List<String>): JsonArray {
+        return buildJsonArray {
+            values.forEach { add(JsonPrimitive(it)) }
         }
     }
 
     // ---------------------------------------------------------
     // 1. User Profile & Streak
     // ---------------------------------------------------------
-    fun observeUserProfile(userId: String): Flow<UserProfile?> = flow {
-        val path = "users/$userId"
-        db.collection("users").document(userId)
-            .snapshots()
-            .map { snapshot ->
-                if (snapshot.exists()) {
-                    snapshot.toObject(UserProfile::class.java, ServerTimestampBehavior.ESTIMATE)
-                } else {
-                    null
-                }
+    fun observeUserProfile(userId: String): Flow<UserProfile?> = observeOnDemandTable(
+        table = "users",
+        op = OperationType.GET,
+        path = "users/$userId"
+    ) {
+        client.postgrest.from("users")
+            .select {
+                filter { eq("id", userId) }
             }
-            .retryTransientFirestoreErrors()
-            .logFirestoreErrors(OperationType.GET, path, userId)
-            .collect { emit(it) }
+            .decodeSingleOrNull<UserProfile>()
     }
 
     suspend fun createUserProfile(
@@ -198,21 +230,20 @@ class SvtRepository(private val db: FirebaseFirestore) {
     ): UserProfile {
         val uid = requireUserId()
         val today = todayDateString()
-        val docRef = db.collection("users").document(uid)
         val cleanFullName = clampMinMax(fullName, "Utilisateur SVT", 2, 100)
         val cleanPhone = phoneNumber.trim().take(30)
         val cleanMassar = massarNumber.trim().take(40)
         val cleanBirthDate = birthDate.trim().take(30)
         val rawEmail = email.trim()
         val cleanEmail = (if (role == "student" && rawEmail.isBlank()) {
-            com.example.core.AuthSessionDraft.defaultStudentTaalimEmail(cleanMassar)
+            AuthSessionDraft.defaultStudentTaalimEmail(cleanMassar)
         } else {
             rawEmail
         }).take(150)
         val cleanEstablishment = establishment.trim().take(150)
-        val currentAuthUser = auth.currentUser
-        val isVerifiedOwnerAdmin = currentAuthUser?.email.equals("biroukayman@gmail.com", ignoreCase = true) &&
-            currentAuthUser?.isEmailVerified == true
+        val isVerifiedOwnerAdmin = SupabaseClientProvider.currentUserEmailOrNull()
+            .equals(SvtBackgroundNotificationWorker.OWNER_ADMIN_EMAIL, ignoreCase = true) &&
+            SupabaseClientProvider.isCurrentEmailVerified()
         val teacherStatus = if (role == "teacher") {
             if (isVerifiedOwnerAdmin) "approved" else "pending"
         } else {
@@ -221,79 +252,55 @@ class SvtRepository(private val db: FirebaseFirestore) {
         val acceptedTerms = role != "student"
         val cleanDeviceId = if (role == "student") sanitizeId(boundDeviceId, 128) else ""
         val cleanDeviceModel = if (role == "student") boundDeviceModel.trim().take(100) else ""
-        val payload = mutableMapOf<String, Any>(
-            "userId" to uid,
-            "fullName" to cleanFullName,
-            "phoneNumber" to cleanPhone,
-            "role" to role,
-            "massarNumber" to cleanMassar,
-            "birthDate" to cleanBirthDate,
-            "email" to cleanEmail,
-            "establishment" to cleanEstablishment,
-            "teacherStatus" to teacherStatus,
-            "mustChangePassword" to mustChangePassword,
-            "acceptedTerms" to acceptedTerms,
-            "xp" to 0L,
-            "loginStreak" to 1L,
-            "lastLoginDate" to today,
-            "unlockedBadgeIds" to emptyList<String>(),
-            "createdAt" to FieldValue.serverTimestamp(),
-            "updatedAt" to FieldValue.serverTimestamp()
-        )
-        if (!avatarUrl.isNullOrBlank()) {
-            payload["avatarUrl"] = avatarUrl
-        }
-        if (cleanDeviceId.isNotBlank()) {
-            payload["boundDeviceId"] = cleanDeviceId
-            payload["boundDeviceModel"] = cleanDeviceModel
-        }
+        val nowIso = SvtTimestamp.nowIsoString()
+
         try {
-            val existingSnap = runCatching { docRef.get().await() }.getOrNull()
-            if (existingSnap != null && existingSnap.exists()) {
-                val updates = mutableMapOf<String, Any>(
-                    "fullName" to cleanFullName,
-                    "phoneNumber" to cleanPhone,
-                    "massarNumber" to cleanMassar,
-                    "birthDate" to cleanBirthDate,
-                    "email" to cleanEmail,
-                    "establishment" to cleanEstablishment,
-                    "mustChangePassword" to mustChangePassword,
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-                if (!avatarUrl.isNullOrBlank()) {
-                    updates["avatarUrl"] = avatarUrl
+            val existingObj = runCatching {
+                client.postgrest.from("users")
+                    .select { filter { eq("id", uid) } }
+                    .decodeSingleOrNull<UserProfile>()
+            }.getOrNull()
+
+            if (existingObj != null) {
+                val existingBoundId = existingObj.boundDeviceId.trim()
+                val resolvedAvatar = avatarUrl?.takeIf { it.isNotBlank() } ?: existingObj.avatarUrl
+                client.postgrest.from("users").update({
+                    set("full_name", cleanFullName)
+                    set("phone_number", cleanPhone)
+                    set("massar_code", cleanMassar)
+                    set("birth_date", cleanBirthDate)
+                    set("email", cleanEmail)
+                    set("establishment", cleanEstablishment)
+                    set("must_change_password", mustChangePassword)
+                    if (!avatarUrl.isNullOrBlank()) {
+                        set("avatar_url", avatarUrl)
+                    }
+                    if (existingBoundId.isBlank() && cleanDeviceId.isNotBlank()) {
+                        set("device_id", cleanDeviceId)
+                        set("device_model", cleanDeviceModel)
+                    }
+                    set("updated_at", nowIso)
+                }) {
+                    filter { eq("id", uid) }
                 }
-                val existingBoundId = existingSnap.getString("boundDeviceId").orEmpty().trim()
-                if (existingBoundId.isBlank() && cleanDeviceId.isNotBlank()) {
-                    updates["boundDeviceId"] = cleanDeviceId
-                    updates["boundDeviceModel"] = cleanDeviceModel
-                }
-                docRef.update(updates).await()
-                val existingObj = existingSnap.toObject(UserProfile::class.java, ServerTimestampBehavior.ESTIMATE)
-                return UserProfile(
+                notifyTableChanged("users")
+                return existingObj.copy(
                     id = uid,
                     userId = uid,
                     fullName = cleanFullName,
                     phoneNumber = cleanPhone,
-                    role = existingObj?.role ?: role,
                     massarNumber = cleanMassar,
                     birthDate = cleanBirthDate,
                     email = cleanEmail,
                     establishment = cleanEstablishment,
-                    teacherStatus = existingObj?.teacherStatus ?: teacherStatus,
                     mustChangePassword = mustChangePassword,
-                    acceptedTerms = existingObj?.acceptedTerms ?: acceptedTerms,
-                    avatarUrl = avatarUrl?.takeIf { it.isNotBlank() } ?: existingObj?.avatarUrl,
-                    xp = existingObj?.xp ?: 0L,
-                    loginStreak = existingObj?.loginStreak ?: 1L,
-                    lastLoginDate = existingObj?.lastLoginDate ?: today,
-                    unlockedBadgeIds = existingObj?.unlockedBadgeIds ?: emptyList(),
+                    avatarUrl = resolvedAvatar,
                     boundDeviceId = existingBoundId.ifBlank { cleanDeviceId },
-                    boundDeviceModel = if (existingBoundId.isBlank()) cleanDeviceModel else existingObj?.boundDeviceModel.orEmpty()
+                    boundDeviceModel = if (existingBoundId.isBlank()) cleanDeviceModel else existingObj.boundDeviceModel
                 )
             }
-            docRef.set(payload).await()
-            return UserProfile(
+
+            val created = UserProfile(
                 id = uid,
                 userId = uid,
                 fullName = cleanFullName,
@@ -306,18 +313,23 @@ class SvtRepository(private val db: FirebaseFirestore) {
                 teacherStatus = teacherStatus,
                 mustChangePassword = mustChangePassword,
                 acceptedTerms = acceptedTerms,
-                avatarUrl = avatarUrl,
+                avatarUrl = avatarUrl?.takeIf { it.isNotBlank() },
                 xp = 0L,
                 loginStreak = 1L,
                 lastLoginDate = today,
                 unlockedBadgeIds = emptyList(),
                 boundDeviceId = cleanDeviceId,
-                boundDeviceModel = cleanDeviceModel
+                boundDeviceModel = cleanDeviceModel,
+                createdAt = SvtTimestamp.now(),
+                updatedAt = SvtTimestamp.now()
             )
+            client.postgrest.from("users").insert(created)
+            notifyTableChanged("users")
+            return created
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.CREATE, docRef.path)
+            handleFirestoreError(e, OperationType.CREATE, "users/$uid")
             throw e
         }
     }
@@ -327,25 +339,29 @@ class SvtRepository(private val db: FirebaseFirestore) {
         val cleanId = sanitizeId(deviceId, 128)
         val cleanModel = deviceModel.trim().take(100)
         require(cleanId.isNotBlank()) { "Device ID cannot be blank" }
-        val docRef = db.collection("users").document(uid)
         return try {
-            val snap = runCatching { docRef.get().await() }.getOrNull()
-            val existingId = snap?.getString("boundDeviceId").orEmpty().trim()
+            val snap = runCatching {
+                client.postgrest.from("users")
+                    .select { filter { eq("id", uid) } }
+                    .decodeSingleOrNull<UserProfile>()
+            }.getOrNull()
+            val existingId = snap?.boundDeviceId.orEmpty().trim()
             if (existingId.isNotBlank()) {
                 return existingId == cleanId
             }
-            docRef.update(
-                mapOf(
-                    "boundDeviceId" to cleanId,
-                    "boundDeviceModel" to cleanModel,
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            ).await()
+            client.postgrest.from("users").update({
+                set("device_id", cleanId)
+                set("device_model", cleanModel)
+                set("updated_at", SvtTimestamp.nowIsoString())
+            }) {
+                filter { eq("id", uid) }
+            }
+            notifyTableChanged("users")
             true
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.UPDATE, docRef.path)
+            handleFirestoreError(e, OperationType.UPDATE, "users/$uid")
             throw e
         }
     }
@@ -353,19 +369,19 @@ class SvtRepository(private val db: FirebaseFirestore) {
     suspend fun resetStudentBoundDevice(studentId: String) {
         requireUserId()
         require(studentId.isNotBlank()) { "Student ID cannot be blank" }
-        val docRef = db.collection("users").document(studentId)
         try {
-            docRef.update(
-                mapOf(
-                    "boundDeviceId" to "",
-                    "boundDeviceModel" to "",
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            ).await()
+            client.postgrest.from("users").update({
+                set("device_id", "")
+                set("device_model", "")
+                set("updated_at", SvtTimestamp.nowIsoString())
+            }) {
+                filter { eq("id", studentId) }
+            }
+            notifyTableChanged("users")
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.UPDATE, docRef.path)
+            handleFirestoreError(e, OperationType.UPDATE, "users/$studentId")
             throw e
         }
     }
@@ -380,20 +396,23 @@ class SvtRepository(private val db: FirebaseFirestore) {
         skipQrLockCheck: Boolean = false
     ) {
         val uid = requireUserId()
-        val docRef = db.collection("users").document(uid)
 
-        // Prevent name change if student registered via teacher QR code
         val effectiveName = if (skipQrLockCheck) {
             fullName.trim()
         } else {
             val existingEnrollment = runCatching {
-                db.collection("enrollments").document(uid).get().await()
+                client.postgrest.from("enrollments")
+                    .select { filter { eq("id", uid) } }
+                    .decodeSingleOrNull<Enrollment>()
             }.getOrNull()
-            val enrolledViaQr = existingEnrollment?.exists() == true &&
-                !existingEnrollment.getString("qrToken").isNullOrBlank()
+            val enrolledViaQr = existingEnrollment != null && existingEnrollment.qrToken.isNotBlank()
             if (enrolledViaQr) {
-                val currentSnap = runCatching { docRef.get().await() }.getOrNull()
-                val storedName = currentSnap?.getString("fullName").orEmpty().trim()
+                val currentProfile = runCatching {
+                    client.postgrest.from("users")
+                        .select { filter { eq("id", uid) } }
+                        .decodeSingleOrNull<UserProfile>()
+                }.getOrNull()
+                val storedName = currentProfile?.fullName.orEmpty().trim()
                 storedName.ifBlank { fullName.trim() }
             } else {
                 fullName.trim()
@@ -401,120 +420,122 @@ class SvtRepository(private val db: FirebaseFirestore) {
         }
 
         val clampedName = clampMinMax(effectiveName, "Utilisateur SVT", 2, 100)
-        val updates = mutableMapOf<String, Any>(
-            "fullName" to clampedName,
-            "phoneNumber" to phoneNumber.trim().take(30),
-            "updatedAt" to FieldValue.serverTimestamp()
-        )
-        if (!avatarUrl.isNullOrBlank()) {
-            updates["avatarUrl"] = avatarUrl
-        }
-        if (birthDate != null) {
-            updates["birthDate"] = birthDate.trim().take(30)
-        }
-        if (mustChangePassword != null) {
-            updates["mustChangePassword"] = mustChangePassword
-        }
-        if (email != null) {
-            updates["email"] = email.trim().take(150)
-        }
         try {
-            docRef.update(updates).await()
+            client.postgrest.from("users").update({
+                set("full_name", clampedName)
+                set("phone_number", phoneNumber.trim().take(30))
+                if (!avatarUrl.isNullOrBlank()) {
+                    set("avatar_url", avatarUrl)
+                }
+                if (birthDate != null) {
+                    set("birth_date", birthDate.trim().take(30))
+                }
+                if (mustChangePassword != null) {
+                    set("must_change_password", mustChangePassword)
+                }
+                if (email != null) {
+                    set("email", email.trim().take(150))
+                }
+                set("updated_at", SvtTimestamp.nowIsoString())
+            }) {
+                filter { eq("id", uid) }
+            }
+            notifyTableChanged("users")
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.UPDATE, docRef.path)
+            handleFirestoreError(e, OperationType.UPDATE, "users/$uid")
             throw e
         }
     }
 
     suspend fun updateProfileAvatar(avatarUrl: String) {
         val uid = requireUserId()
-        val docRef = db.collection("users").document(uid)
         try {
-            docRef.update(
-                mapOf(
-                    "avatarUrl" to avatarUrl,
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            ).await()
+            client.postgrest.from("users").update({
+                set("avatar_url", avatarUrl)
+                set("updated_at", SvtTimestamp.nowIsoString())
+            }) {
+                filter { eq("id", uid) }
+            }
+            notifyTableChanged("users")
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.UPDATE, docRef.path)
+            handleFirestoreError(e, OperationType.UPDATE, "users/$uid")
             throw e
         }
     }
 
-    fun observeAllTeachers(): Flow<List<UserProfile>> = flow {
-        val uid = requireUserId()
-        db.collection("users")
-            .whereEqualTo("role", "teacher")
-            .snapshots()
-            .map { snapshot ->
-                snapshot.toObjects(UserProfile::class.java, ServerTimestampBehavior.ESTIMATE)
-                    .sortedWith(
-                        compareBy<UserProfile>(
-                            { when (it.teacherStatus) { "pending" -> 0; "rejected" -> 1; else -> 2 } },
-                            { -(it.createdAt?.seconds ?: 0L) }
-                        )
-                    )
+    fun observeAllTeachers(): Flow<List<UserProfile>> = observeOnDemandTable(
+        table = "users",
+        op = OperationType.LIST,
+        path = "users"
+    ) {
+        client.postgrest.from("users")
+            .select {
+                filter { eq("role", "teacher") }
             }
-            .logFirestoreErrors(OperationType.LIST, "users", uid)
-            .collect { emit(it) }
+            .decodeList<UserProfile>()
+            .sortedWith(
+                compareBy<UserProfile>(
+                    { when (it.teacherStatus) { "pending" -> 0; "rejected" -> 1; else -> 2 } },
+                    { -(it.createdAt?.seconds ?: 0L) }
+                )
+            )
     }
 
     suspend fun updateTeacherApprovalStatus(teacherUserId: String, status: String) {
         requireUserId()
         require(status in setOf("pending", "approved", "rejected")) { "Invalid teacher status" }
-        val docRef = db.collection("users").document(teacherUserId)
         try {
-            docRef.update(
-                mapOf(
-                    "teacherStatus" to status,
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            ).await()
+            client.postgrest.from("users").update({
+                set("status", status)
+                set("updated_at", SvtTimestamp.nowIsoString())
+            }) {
+                filter { eq("id", teacherUserId) }
+            }
+            notifyTableChanged("users")
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.UPDATE, docRef.path)
+            handleFirestoreError(e, OperationType.UPDATE, "users/$teacherUserId")
             throw e
         }
     }
 
     suspend fun markPasswordChanged(mustChange: Boolean = false) {
         val uid = requireUserId()
-        val docRef = db.collection("users").document(uid)
         try {
-            docRef.update(
-                mapOf(
-                    "mustChangePassword" to mustChange,
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            ).await()
+            client.postgrest.from("users").update({
+                set("must_change_password", mustChange)
+                set("updated_at", SvtTimestamp.nowIsoString())
+            }) {
+                filter { eq("id", uid) }
+            }
+            notifyTableChanged("users")
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.UPDATE, docRef.path)
+            handleFirestoreError(e, OperationType.UPDATE, "users/$uid")
             throw e
         }
     }
 
     suspend fun acceptTermsOfUse() {
         val uid = requireUserId()
-        val docRef = db.collection("users").document(uid)
         try {
-            docRef.update(
-                mapOf(
-                    "acceptedTerms" to true,
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            ).await()
+            client.postgrest.from("users").update({
+                set("accepted_terms", true)
+                set("updated_at", SvtTimestamp.nowIsoString())
+            }) {
+                filter { eq("id", uid) }
+            }
+            notifyTableChanged("users")
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.UPDATE, docRef.path)
+            handleFirestoreError(e, OperationType.UPDATE, "users/$uid")
             throw e
         }
     }
@@ -554,22 +575,23 @@ class SvtRepository(private val db: FirebaseFirestore) {
         }
 
         if (streakChanged || newlyUnlocked.isNotEmpty()) {
-            val docRef = db.collection("users").document(uid)
             val addedXp = newlyUnlocked.sumOf { it.xpReward }
             val mergedBadges = (profile.unlockedBadgeIds + newlyUnlocked.map { it.id }).distinct()
-            val updates = mapOf(
-                "loginStreak" to newStreak,
-                "lastLoginDate" to today,
-                "xp" to (profile.xp + addedXp),
-                "unlockedBadgeIds" to mergedBadges,
-                "updatedAt" to FieldValue.serverTimestamp()
-            )
             try {
-                docRef.update(updates).await()
+                client.postgrest.from("users").update({
+                    set("streak_days", newStreak)
+                    set("last_login_date", today)
+                    set("xp", profile.xp + addedXp)
+                    set("badges", mergedBadges)
+                    set("updated_at", SvtTimestamp.nowIsoString())
+                }) {
+                    filter { eq("id", uid) }
+                }
+                notifyTableChanged("users")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                handleFirestoreError(e, OperationType.UPDATE, docRef.path)
+                handleFirestoreError(e, OperationType.UPDATE, "users/$uid")
                 throw e
             }
         }
@@ -579,49 +601,45 @@ class SvtRepository(private val db: FirebaseFirestore) {
     // ---------------------------------------------------------
     // 2. Classes & QR Codes (Teacher + Student Lookup)
     // ---------------------------------------------------------
-    fun observeTeacherClasses(teacherId: String): Flow<List<SvtClass>> = flow {
-        val path = "classes"
-        db.collection("classes")
-            .whereEqualTo("teacherId", teacherId)
-            .snapshots()
-            .map { snapshot ->
-                snapshot.toObjects(SvtClass::class.java, ServerTimestampBehavior.ESTIMATE)
-                    .sortedByDescending { it.createdAt ?: Timestamp(0, 0) }
+    fun observeTeacherClasses(teacherId: String): Flow<List<SvtClass>> = observeOnDemandTable(
+        table = "classes",
+        op = OperationType.LIST,
+        path = "classes"
+    ) {
+        client.postgrest.from("classes")
+            .select {
+                filter { eq("teacher_id", teacherId) }
             }
-            .logFirestoreErrors(OperationType.LIST, path, teacherId)
-            .collect { emit(it) }
+            .decodeList<SvtClass>()
+            .sortedByDescending { it.createdAt ?: SvtTimestamp(0L, 0) }
     }
 
-    fun observeClassById(classId: String): Flow<SvtClass?> = flow {
-        val path = "classes/$classId"
-        db.collection("classes").document(classId)
-            .snapshots()
-            .map { snapshot ->
-                if (snapshot.exists()) {
-                    snapshot.toObject(SvtClass::class.java, ServerTimestampBehavior.ESTIMATE)
-                } else {
-                    null
-                }
+    fun observeClassById(classId: String): Flow<SvtClass?> = observeOnDemandTable(
+        table = "classes",
+        op = OperationType.GET,
+        path = "classes/$classId"
+    ) {
+        client.postgrest.from("classes")
+            .select {
+                filter { eq("id", classId) }
             }
-            .retryTransientFirestoreErrors()
-            .logFirestoreErrors(OperationType.GET, path, requireUserId())
-            .collect { emit(it) }
+            .decodeSingleOrNull<SvtClass>()
     }
 
     // ---------------------------------------------------------
     // 1b. Establishments (Teacher Schools / Centers)
     // ---------------------------------------------------------
-    fun observeTeacherEstablishments(teacherId: String): Flow<List<Establishment>> = flow {
-        val path = "establishments"
-        db.collection("establishments")
-            .whereEqualTo("teacherId", teacherId)
-            .snapshots()
-            .map { snapshot ->
-                snapshot.toObjects(Establishment::class.java, ServerTimestampBehavior.ESTIMATE)
-                    .sortedBy { it.name.lowercase(Locale.getDefault()) }
+    fun observeTeacherEstablishments(teacherId: String): Flow<List<Establishment>> = observeOnDemandTable(
+        table = "establishments",
+        op = OperationType.LIST,
+        path = "establishments"
+    ) {
+        client.postgrest.from("establishments")
+            .select {
+                filter { eq("teacher_id", teacherId) }
             }
-            .logFirestoreErrors(OperationType.LIST, path, teacherId)
-            .collect { emit(it) }
+            .decodeList<Establishment>()
+            .sortedBy { it.name.lowercase(Locale.getDefault()) }
     }
 
     suspend fun createEstablishment(
@@ -635,28 +653,24 @@ class SvtRepository(private val db: FirebaseFirestore) {
         val cleanName = name.trim().take(120)
         val cleanCity = city.trim().take(100)
         require(cleanName.length >= 2) { "Establishment name must be at least 2 characters" }
-        val docRef = db.collection("establishments").document(estId)
-        val payload = mapOf(
-            "teacherId" to uid,
-            "teacherName" to cleanTeacher,
-            "name" to cleanName,
-            "city" to cleanCity,
-            "createdAt" to FieldValue.serverTimestamp(),
-            "updatedAt" to FieldValue.serverTimestamp()
+        val now = SvtTimestamp.now()
+        val created = Establishment(
+            id = estId,
+            teacherId = uid,
+            teacherName = cleanTeacher,
+            name = cleanName,
+            city = cleanCity,
+            createdAt = now,
+            updatedAt = now
         )
         try {
-            docRef.set(payload).await()
-            return Establishment(
-                id = estId,
-                teacherId = uid,
-                teacherName = cleanTeacher,
-                name = cleanName,
-                city = cleanCity
-            )
+            client.postgrest.from("establishments").insert(created)
+            notifyTableChanged("establishments")
+            return created
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.CREATE, docRef.path)
+            handleFirestoreError(e, OperationType.CREATE, "establishments/$estId")
             throw e
         }
     }
@@ -672,40 +686,32 @@ class SvtRepository(private val db: FirebaseFirestore) {
         require(establishmentId.isNotBlank() && cleanName.length >= 2) {
             "Establishment name must be at least 2 characters"
         }
-        val docRef = db.collection("establishments").document(establishmentId)
+        val nowIso = SvtTimestamp.nowIsoString()
         try {
-            val ops = mutableListOf<(WriteBatch) -> Unit>()
-            ops += { batch ->
-                batch.update(
-                    docRef,
-                    mapOf(
-                        "name" to cleanName,
-                        "city" to cleanCity,
-                        "updatedAt" to FieldValue.serverTimestamp()
-                    )
-                )
-            }
-            val linkedClasses = db.collection("classes")
-                .whereEqualTo("teacherId", uid)
-                .whereEqualTo("establishmentId", establishmentId)
-                .get()
-                .await()
-            for (clsDoc in linkedClasses.documents) {
-                ops += { batch ->
-                    batch.update(
-                        clsDoc.reference,
-                        mapOf(
-                            "establishmentName" to cleanName,
-                            "updatedAt" to FieldValue.serverTimestamp()
-                        )
-                    )
+            client.postgrest.from("establishments").update({
+                set("name", cleanName)
+                set("city", cleanCity)
+                set("updated_at", nowIso)
+            }) {
+                filter {
+                    eq("id", establishmentId)
+                    eq("teacher_id", uid)
                 }
             }
-            commitWriteOpsChunked(ops)
+            client.postgrest.from("classes").update({
+                set("establishment_name", cleanName)
+                set("updated_at", nowIso)
+            }) {
+                filter {
+                    eq("teacher_id", uid)
+                    eq("establishment_id", establishmentId)
+                }
+            }
+            notifyTableChanged("establishments", "classes")
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.UPDATE, docRef.path)
+            handleFirestoreError(e, OperationType.UPDATE, "establishments/$establishmentId")
             throw e
         }
     }
@@ -713,32 +719,28 @@ class SvtRepository(private val db: FirebaseFirestore) {
     suspend fun deleteEstablishment(establishmentId: String) {
         val uid = requireUserId()
         if (establishmentId.isBlank()) return
-        val docRef = db.collection("establishments").document(establishmentId)
         try {
-            val ops = mutableListOf<(WriteBatch) -> Unit>()
-            ops += { batch -> batch.delete(docRef) }
-            val linkedClasses = db.collection("classes")
-                .whereEqualTo("teacherId", uid)
-                .whereEqualTo("establishmentId", establishmentId)
-                .get()
-                .await()
-            for (clsDoc in linkedClasses.documents) {
-                ops += { batch ->
-                    batch.update(
-                        clsDoc.reference,
-                        mapOf(
-                            "establishmentId" to "",
-                            "establishmentName" to "",
-                            "updatedAt" to FieldValue.serverTimestamp()
-                        )
-                    )
+            client.postgrest.from("classes").update({
+                set("establishment_id", "")
+                set("establishment_name", "")
+                set("updated_at", SvtTimestamp.nowIsoString())
+            }) {
+                filter {
+                    eq("teacher_id", uid)
+                    eq("establishment_id", establishmentId)
                 }
             }
-            commitWriteOpsChunked(ops)
+            client.postgrest.from("establishments").delete {
+                filter {
+                    eq("id", establishmentId)
+                    eq("teacher_id", uid)
+                }
+            }
+            notifyTableChanged("establishments", "classes")
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.DELETE, docRef.path)
+            handleFirestoreError(e, OperationType.DELETE, "establishments/$establishmentId")
             throw e
         }
     }
@@ -754,58 +756,48 @@ class SvtRepository(private val db: FirebaseFirestore) {
         val uid = requireUserId()
         val classId = "cls_${UUID.randomUUID().toString().take(8)}"
         val qrToken = "SVT-${UUID.randomUUID().toString().replace("-", "").take(8).uppercase(Locale.US)}"
-        val classRef = db.collection("classes").document(classId)
-        val codeRef = db.collection("class_codes").document(qrToken)
         val cleanTeacher = teacherName.trim().ifBlank { "Professeur" }.take(100)
         val cleanName = clampMinMax(name, "Classe SVT", 2, 100)
         val cleanYear = clampMinMax(academicYear, "2025-2026", 2, 30)
         val cleanLevel = level.trim().ifBlank { "SVT" }.take(50)
         val cleanEstId = establishmentId.trim().take(128)
         val cleanEstName = if (cleanEstId.isNotEmpty()) establishmentName.trim().take(120) else ""
+        val now = SvtTimestamp.now()
 
-        val classPayload = mapOf(
-            "teacherId" to uid,
-            "teacherName" to cleanTeacher,
-            "name" to cleanName,
-            "academicYear" to cleanYear,
-            "level" to cleanLevel,
-            "qrToken" to qrToken,
-            "establishmentId" to cleanEstId,
-            "establishmentName" to cleanEstName,
-            "visibleLabDomains" to SvtClass.DEFAULT_LAB_DOMAINS,
-            "createdAt" to FieldValue.serverTimestamp(),
-            "updatedAt" to FieldValue.serverTimestamp()
+        val svtClass = SvtClass(
+            id = classId,
+            teacherId = uid,
+            teacherName = cleanTeacher,
+            name = cleanName,
+            academicYear = cleanYear,
+            level = cleanLevel,
+            qrToken = qrToken,
+            establishmentId = cleanEstId,
+            establishmentName = cleanEstName,
+            visibleLabDomains = SvtClass.DEFAULT_LAB_DOMAINS,
+            createdAt = now,
+            updatedAt = now
         )
-        val codePayload = mapOf(
-            "classId" to classId,
-            "className" to cleanName,
-            "academicYear" to cleanYear,
-            "teacherId" to uid,
-            "teacherName" to cleanTeacher,
-            "createdAt" to FieldValue.serverTimestamp()
+        val classCode = ClassCode(
+            id = qrToken,
+            classId = classId,
+            className = cleanName,
+            academicYear = cleanYear,
+            teacherId = uid,
+            teacherName = cleanTeacher,
+            isActive = true,
+            createdAt = now
         )
 
         try {
-            val batch = db.batch()
-            batch.set(classRef, classPayload)
-            batch.set(codeRef, codePayload)
-            batch.commit().await()
-            return SvtClass(
-                id = classId,
-                teacherId = uid,
-                teacherName = cleanTeacher,
-                name = cleanName,
-                academicYear = cleanYear,
-                level = cleanLevel,
-                qrToken = qrToken,
-                establishmentId = cleanEstId,
-                establishmentName = cleanEstName,
-                visibleLabDomains = SvtClass.DEFAULT_LAB_DOMAINS
-            )
+            client.postgrest.from("classes").insert(svtClass)
+            client.postgrest.from("class_codes").insert(classCode)
+            notifyTableChanged("classes", "class_codes")
+            return svtClass
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.CREATE, classRef.path)
+            handleFirestoreError(e, OperationType.CREATE, "classes/$classId")
             throw e
         }
     }
@@ -818,7 +810,7 @@ class SvtRepository(private val db: FirebaseFirestore) {
         establishmentId: String,
         establishmentName: String
     ) {
-        requireUserId()
+        val uid = requireUserId()
         val cleanName = name.trim().take(100)
         val cleanLevel = level.trim().ifBlank { "SVT" }.take(50)
         val cleanYear = academicYear.trim().ifBlank { "2025-2026" }.take(30)
@@ -827,65 +819,63 @@ class SvtRepository(private val db: FirebaseFirestore) {
         require(svtClass.id.isNotBlank() && cleanName.length >= 2) {
             "Class name must be at least 2 characters"
         }
-        val classRef = db.collection("classes").document(svtClass.id)
         try {
-            val needsCodeUpdate = svtClass.qrToken.isNotBlank() &&
+            client.postgrest.from("classes").update({
+                set("name", cleanName)
+                set("level", cleanLevel)
+                set("academic_year", cleanYear)
+                set("establishment_id", cleanEstId)
+                set("establishment_name", cleanEstName)
+                set("updated_at", SvtTimestamp.nowIsoString())
+            }) {
+                filter {
+                    eq("id", svtClass.id)
+                    eq("teacher_id", uid)
+                }
+            }
+            if (svtClass.qrToken.isNotBlank() &&
                 (svtClass.name.trim() != cleanName || svtClass.academicYear.trim() != cleanYear)
-            val codeRef = if (needsCodeUpdate) {
-                db.collection("class_codes").document(svtClass.qrToken)
-            } else {
-                null
+            ) {
+                runCatching {
+                    client.postgrest.from("class_codes").update({
+                        set("class_name", cleanName)
+                        set("academic_year", cleanYear)
+                    }) {
+                        filter {
+                            eq("id", svtClass.qrToken)
+                            eq("teacher_id", uid)
+                        }
+                    }
+                }
             }
-            val codeExists = codeRef?.let { ref ->
-                runCatching { ref.get().await().exists() }.getOrDefault(false)
-            } == true
-
-            val batch = db.batch()
-            batch.update(
-                classRef,
-                mapOf(
-                    "name" to cleanName,
-                    "level" to cleanLevel,
-                    "academicYear" to cleanYear,
-                    "establishmentId" to cleanEstId,
-                    "establishmentName" to cleanEstName,
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            )
-            if (codeRef != null && codeExists) {
-                batch.update(
-                    codeRef,
-                    mapOf(
-                        "className" to cleanName,
-                        "academicYear" to cleanYear
-                    )
-                )
-            }
-            batch.commit().await()
+            notifyTableChanged("classes", "class_codes")
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.UPDATE, classRef.path)
+            handleFirestoreError(e, OperationType.UPDATE, "classes/${svtClass.id}")
             throw e
         }
     }
 
     suspend fun updateClassLabDomains(classId: String, domains: List<String>) {
-        requireUserId()
+        val uid = requireUserId()
         val sanitized = domains.map { it.trim() }.filter { it in SvtClass.DEFAULT_LAB_DOMAINS }.distinct()
         require(sanitized.isNotEmpty()) { "At least one Labo SVT domain must remain selected." }
-        val docRef = db.collection("classes").document(classId)
         try {
-            docRef.update(
-                mapOf(
-                    "visibleLabDomains" to sanitized,
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            ).await()
+            client.postgrest.from("classes").update({
+                set("visible_domains", sanitized)
+                set("updated_at", SvtTimestamp.nowIsoString())
+            }) {
+                filter {
+                    eq("id", classId)
+                    eq("teacher_id", uid)
+                }
+            }
+            notifyTableChanged("classes")
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.UPDATE, docRef.path)
+            handleFirestoreError(e, OperationType.UPDATE, "classes/$classId")
             throw e
         }
     }
@@ -901,11 +891,17 @@ class SvtRepository(private val db: FirebaseFirestore) {
         var lastPath = "class_codes/${candidates.first()}"
         return try {
             for (candidate in candidates) {
-                val docRef = db.collection("class_codes").document(candidate)
-                lastPath = docRef.path
-                val snap = docRef.get().await()
-                if (snap.exists()) {
-                    return snap.toObject(ClassCode::class.java, ServerTimestampBehavior.ESTIMATE)
+                lastPath = "class_codes/$candidate"
+                val found = client.postgrest.from("class_codes")
+                    .select {
+                        filter {
+                            eq("id", candidate)
+                            eq("is_active", true)
+                        }
+                    }
+                    .decodeSingleOrNull<ClassCode>()
+                if (found != null) {
+                    return found
                 }
             }
             null
@@ -922,44 +918,41 @@ class SvtRepository(private val db: FirebaseFirestore) {
         val classId = svtClass.id
         require(classId.isNotBlank()) { "Class ID cannot be blank" }
         try {
-            val docRefsToDelete = mutableListOf<com.google.firebase.firestore.DocumentReference>()
-            val classRef = db.collection("classes").document(classId)
-            if (runCatching { classRef.get().await().exists() }.getOrDefault(true)) {
-                docRefsToDelete += classRef
+            // Delete Storage files belonging to this class's resources cleanly first
+            val classResources = runCatching {
+                client.postgrest.from("resources")
+                    .select {
+                        filter {
+                            eq("teacher_id", uid)
+                            eq("class_id", classId)
+                        }
+                    }
+                    .decodeList<CourseResource>()
+            }.getOrDefault(emptyList())
+            classResources.forEach { res ->
+                deleteStorageObjectForResource(res.fileUrl)
             }
-            val token = svtClass.qrToken.trim()
-            if (token.isNotBlank()) {
-                val codeRef = db.collection("class_codes").document(token)
-                if (runCatching { codeRef.get().await().exists() }.getOrDefault(false)) {
-                    docRefsToDelete += codeRef
+
+            // PostgreSQL ON DELETE CASCADE removes child rows across enrollments, rosters, quizzes, attempts, resources, video_tracking, announcements, private_messages, app_updates, class_codes
+            client.postgrest.from("classes").delete {
+                filter {
+                    eq("id", classId)
+                    eq("teacher_id", uid)
                 }
             }
-            val collectionsByClass = listOf(
+            notifyTableChanged(
+                "classes",
+                "class_codes",
                 "enrollments",
                 "class_rosters",
                 "quizzes",
                 "quiz_attempts",
                 "resources",
-                "resource_chunks",
                 "video_tracking",
                 "announcements",
                 "private_messages",
                 "app_updates"
             )
-            for (col in collectionsByClass) {
-                val snaps = db.collection(col)
-                    .whereEqualTo("teacherId", uid)
-                    .whereEqualTo("classId", classId)
-                    .get()
-                    .await()
-                docRefsToDelete.addAll(snaps.documents.map { it.reference })
-            }
-
-            docRefsToDelete.chunked(400).forEach { chunk ->
-                val batch = db.batch()
-                chunk.forEach { batch.delete(it) }
-                batch.commit().await()
-            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -969,35 +962,33 @@ class SvtRepository(private val db: FirebaseFirestore) {
     }
 
     // ---------------------------------------------------------
-    // 3. Enrollments (QR Join -> Teacher Validation -> Cascade Delete)
+    // 3. Enrollments (Realtime + QR Join + Teacher Validation)
     // ---------------------------------------------------------
-    fun observeStudentEnrollment(studentId: String): Flow<Enrollment?> = flow {
-        val path = "enrollments/$studentId"
-        db.collection("enrollments").document(studentId)
-            .snapshots()
-            .map { snapshot ->
-                if (snapshot.exists()) {
-                    snapshot.toObject(Enrollment::class.java, ServerTimestampBehavior.ESTIMATE)
-                } else {
-                    null
-                }
+    fun observeStudentEnrollment(studentId: String): Flow<Enrollment?> = observeRealtimeTable(
+        table = "enrollments",
+        channelKey = "stu_$studentId",
+        op = OperationType.GET,
+        path = "enrollments/$studentId"
+    ) {
+        client.postgrest.from("enrollments")
+            .select {
+                filter { eq("id", studentId) }
             }
-            .retryTransientFirestoreErrors()
-            .logFirestoreErrors(OperationType.GET, path, studentId)
-            .collect { emit(it) }
+            .decodeSingleOrNull<Enrollment>()
     }
 
-    fun observeTeacherEnrollments(teacherId: String): Flow<List<Enrollment>> = flow {
-        val path = "enrollments"
-        db.collection("enrollments")
-            .whereEqualTo("teacherId", teacherId)
-            .snapshots()
-            .map { snapshot ->
-                snapshot.toObjects(Enrollment::class.java, ServerTimestampBehavior.ESTIMATE)
-                    .sortedByDescending { it.requestedAt ?: Timestamp(0, 0) }
+    fun observeTeacherEnrollments(teacherId: String): Flow<List<Enrollment>> = observeRealtimeTable(
+        table = "enrollments",
+        channelKey = "tch_$teacherId",
+        op = OperationType.LIST,
+        path = "enrollments"
+    ) {
+        client.postgrest.from("enrollments")
+            .select {
+                filter { eq("teacher_id", teacherId) }
             }
-            .logFirestoreErrors(OperationType.LIST, path, teacherId)
-            .collect { emit(it) }
+            .decodeList<Enrollment>()
+            .sortedByDescending { it.requestedAt ?: SvtTimestamp(0L, 0) }
     }
 
     suspend fun requestEnrollment(
@@ -1008,8 +999,6 @@ class SvtRepository(private val db: FirebaseFirestore) {
         qrToken: String = ""
     ): Enrollment {
         val uid = requireUserId()
-        val docRef = db.collection("enrollments").document(uid)
-        val existing = runCatching { docRef.get().await() }.getOrNull()
         val resolvedToken = classCode.id.trim().ifBlank { qrToken.trim() }.take(64)
         val status = if (resolvedToken.isNotBlank()) "approved" else "pending"
         val cleanName = clampMinMax(studentName, "Élève SVT", 2, 100)
@@ -1017,72 +1006,52 @@ class SvtRepository(private val db: FirebaseFirestore) {
         val cleanMassar = massarNumber.trim().take(40)
         val cleanClassName = clampMinMax(classCode.className, "Classe SVT", 2, 100)
         val cleanTeacherName = classCode.teacherName.trim().ifBlank { "Professeur" }.take(100)
-        val payload = mutableMapOf<String, Any>(
-            "studentId" to uid,
-            "classId" to classCode.classId,
-            "className" to cleanClassName,
-            "teacherId" to classCode.teacherId,
-            "teacherName" to cleanTeacherName,
-            "studentName" to cleanName,
-            "studentPhone" to cleanPhone,
-            "massarNumber" to cleanMassar,
-            "status" to status,
-            "requestedAt" to FieldValue.serverTimestamp(),
-            "updatedAt" to FieldValue.serverTimestamp()
+        val now = SvtTimestamp.now()
+        val enrollment = Enrollment(
+            id = uid,
+            studentId = uid,
+            classId = classCode.classId,
+            className = cleanClassName,
+            teacherId = classCode.teacherId,
+            teacherName = cleanTeacherName,
+            studentName = cleanName,
+            studentPhone = cleanPhone,
+            massarNumber = cleanMassar,
+            qrToken = resolvedToken,
+            status = status,
+            requestedAt = now,
+            validatedAt = if (resolvedToken.isNotBlank()) now else null,
+            updatedAt = now
         )
-        if (resolvedToken.isNotBlank()) {
-            payload["qrToken"] = resolvedToken
-            payload["validatedAt"] = FieldValue.serverTimestamp()
-        }
         try {
-            if (existing != null && existing.exists()) {
-                docRef.delete().await()
-            }
-            try {
-                docRef.set(payload).await()
-            } catch (e: Exception) {
-                if (existing == null && isPermissionDeniedError(e)) {
-                    // Handle stale server enrollment doc when cache/get missed it
-                    val deleted = runCatching { docRef.delete().await() }.isSuccess
-                    if (deleted) {
-                        docRef.set(payload).await()
-                    } else {
-                        throw e
-                    }
-                } else {
-                    throw e
+            // Clear any prior enrollment row first so RLS INSERT checks apply cleanly
+            runCatching {
+                client.postgrest.from("enrollments").delete {
+                    filter { eq("id", uid) }
                 }
             }
-            return Enrollment(
-                id = uid,
-                studentId = uid,
-                classId = classCode.classId,
-                className = cleanClassName,
-                teacherId = classCode.teacherId,
-                teacherName = cleanTeacherName,
-                studentName = cleanName,
-                studentPhone = cleanPhone,
-                massarNumber = cleanMassar,
-                qrToken = resolvedToken,
-                status = status
-            )
+            client.postgrest.from("enrollments").insert(enrollment)
+            notifyTableChanged("enrollments", "classes", "quizzes", "resources", "announcements", "glossary_entries", "app_updates")
+            return enrollment
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.CREATE, docRef.path)
+            handleFirestoreError(e, OperationType.CREATE, "enrollments/$uid")
             throw e
         }
     }
 
     suspend fun clearOwnEnrollment() {
         val uid = requireUserId()
-        val docRef = db.collection("enrollments").document(uid)
         try {
-            docRef.delete().await()
+            client.postgrest.from("enrollments").delete {
+                filter { eq("id", uid) }
+            }
+            notifyTableChanged("enrollments")
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.DELETE, docRef.path)
+            handleFirestoreError(e, OperationType.DELETE, "enrollments/$uid")
             throw e
         }
     }
@@ -1112,92 +1081,113 @@ class SvtRepository(private val db: FirebaseFirestore) {
 
         val cleanNotifTitle = notifTitle.trim().ifBlank { "BioTerre SVT" }.take(200)
         val cleanNotifBody = notifBody.trim().ifBlank { cleanNotifTitle }.take(1000)
+        val now = SvtTimestamp.now()
+        val nowIso = SvtTimestamp.nowIsoString()
         val firstPath = "enrollments/${distinctEnrollments.first().studentId}"
         try {
-            val criticalOps = mutableListOf<(WriteBatch) -> Unit>()
-
-            // 1. Approve each enrollment and create its welcome notification first
-            for (enrollment in distinctEnrollments) {
-                val enrollRef = db.collection("enrollments").document(enrollment.studentId)
-                criticalOps += { batch ->
-                    batch.update(
-                        enrollRef,
-                        mapOf(
-                            "status" to "approved",
-                            "validatedAt" to FieldValue.serverTimestamp(),
-                            "updatedAt" to FieldValue.serverTimestamp()
-                        )
-                    )
-                }
-                val notifRef = db.collection("student_notifications").document()
-                criticalOps += { batch ->
-                    batch.set(
-                        notifRef,
-                        mapOf(
-                            "studentId" to enrollment.studentId,
-                            "teacherId" to uid,
-                            "type" to "enrollment",
-                            "title" to cleanNotifTitle,
-                            "body" to cleanNotifBody,
-                            "isRead" to false,
-                            "createdAt" to FieldValue.serverTimestamp()
-                        )
-                    )
+            val studentIds = distinctEnrollments.map { it.studentId }
+            client.postgrest.from("enrollments").update({
+                set("status", "approved")
+                set("validated_at", nowIso)
+                set("updated_at", nowIso)
+            }) {
+                filter {
+                    eq("teacher_id", uid)
+                    isIn("student_id", studentIds)
                 }
             }
-            commitWriteOpsChunked(criticalOps)
 
-            // 2. Backfill approvedStudentIds separately so a legacy invalid doc cannot block approval
-            val backfillUpdates = mutableListOf<Pair<com.google.firebase.firestore.DocumentReference, Map<String, Any>>>()
-            val classScopedCollections = listOf("quizzes", "resources", "announcements")
+            val notifs = distinctEnrollments.map { enr ->
+                StudentNotification(
+                    id = "notif_${UUID.randomUUID().toString().replace("-", "").take(12)}",
+                    studentId = enr.studentId,
+                    teacherId = uid,
+                    type = "enrollment",
+                    title = cleanNotifTitle,
+                    body = cleanNotifBody,
+                    isRead = false,
+                    createdAt = now
+                )
+            }
+            client.postgrest.from("student_notifications").insert(notifs)
+
+            // Backfill approved_student_ids on teacher class content and glossary
             val byClass = distinctEnrollments.groupBy { it.classId }
             for ((classId, classEnrollments) in byClass) {
                 if (classId.isBlank()) continue
-                val studentIds = classEnrollments.map { it.studentId }.distinct()
-                for (col in classScopedCollections) {
-                    val docs = db.collection(col)
-                        .whereEqualTo("teacherId", uid)
-                        .whereEqualTo("classId", classId)
-                        .get()
-                        .await()
-                    for (doc in docs.documents) {
-                        if (col == "resources" && !isDocSafeForResourceUpdate(doc)) continue
-                        val existingIds = (doc.get("approvedStudentIds") as? List<*>)
-                            ?.mapNotNull { it as? String }
-                            .orEmpty()
-                        val remainingSlots = (100 - existingIds.size).coerceAtLeast(0)
-                        if (remainingSlots <= 0) continue
-                        val toAdd = studentIds.filterNot { it in existingIds }.take(remainingSlots)
-                        if (toAdd.isEmpty()) continue
-                        backfillUpdates += doc.reference to mapOf(
-                            "approvedStudentIds" to FieldValue.arrayUnion(*toAdd.toTypedArray()),
-                            "updatedAt" to FieldValue.serverTimestamp()
-                        )
+                val clsStudentIds = classEnrollments.map { it.studentId }.distinct()
+
+                val quizzes = runCatching {
+                    client.postgrest.from("quizzes")
+                        .select { filter { eq("teacher_id", uid); eq("class_id", classId) } }
+                        .decodeList<Quiz>()
+                }.getOrDefault(emptyList())
+                for (quiz in quizzes) {
+                    val merged = (quiz.approvedStudentIds + clsStudentIds).distinct().take(500)
+                    if (merged.size > quiz.approvedStudentIds.size) {
+                        runCatching {
+                            client.postgrest.from("quizzes").update({
+                                set("approved_student_ids", merged)
+                                set("updated_at", nowIso)
+                            }) { filter { eq("id", quiz.id) } }
+                        }
+                    }
+                }
+
+                val resources = runCatching {
+                    client.postgrest.from("resources")
+                        .select { filter { eq("teacher_id", uid); eq("class_id", classId) } }
+                        .decodeList<CourseResource>()
+                }.getOrDefault(emptyList())
+                for (res in resources) {
+                    val merged = (res.approvedStudentIds + clsStudentIds).distinct().take(500)
+                    if (merged.size > res.approvedStudentIds.size) {
+                        runCatching {
+                            client.postgrest.from("resources").update({
+                                set("approved_student_ids", merged)
+                                set("updated_at", nowIso)
+                            }) { filter { eq("id", res.id) } }
+                        }
+                    }
+                }
+
+                val announcements = runCatching {
+                    client.postgrest.from("announcements")
+                        .select { filter { eq("teacher_id", uid); eq("class_id", classId) } }
+                        .decodeList<Announcement>()
+                }.getOrDefault(emptyList())
+                for (ann in announcements) {
+                    val merged = (ann.approvedStudentIds + clsStudentIds).distinct().take(500)
+                    if (merged.size > ann.approvedStudentIds.size) {
+                        runCatching {
+                            client.postgrest.from("announcements").update({
+                                set("approved_student_ids", merged)
+                                set("updated_at", nowIso)
+                            }) { filter { eq("id", ann.id) } }
+                        }
                     }
                 }
             }
 
-            // 3. Query teacher glossary_entries only ONCE for all approved students
             val allStudentIds = distinctEnrollments.map { it.studentId }.distinct()
-            val glossaryDocs = db.collection("glossary_entries")
-                .whereEqualTo("teacherId", uid)
-                .get()
-                .await()
-            for (doc in glossaryDocs.documents) {
-                val existingIds = (doc.get("approvedStudentIds") as? List<*>)
-                    ?.mapNotNull { it as? String }
-                    .orEmpty()
-                val remainingSlots = (500 - existingIds.size).coerceAtLeast(0)
-                if (remainingSlots <= 0) continue
-                val toAdd = allStudentIds.filterNot { it in existingIds }.take(remainingSlots)
-                if (toAdd.isEmpty()) continue
-                backfillUpdates += doc.reference to mapOf(
-                    "approvedStudentIds" to FieldValue.arrayUnion(*toAdd.toTypedArray()),
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
+            val glossary = runCatching {
+                client.postgrest.from("glossary_entries")
+                    .select { filter { eq("teacher_id", uid) } }
+                    .decodeList<CustomGlossaryEntry>()
+            }.getOrDefault(emptyList())
+            for (entry in glossary) {
+                val merged = (entry.approvedStudentIds + allStudentIds).distinct().take(500)
+                if (merged.size > entry.approvedStudentIds.size) {
+                    runCatching {
+                        client.postgrest.from("glossary_entries").update({
+                            set("approved_student_ids", merged)
+                            set("updated_at", nowIso)
+                        }) { filter { eq("id", entry.id) } }
+                    }
+                }
             }
 
-            commitBackfillOpsSafely(backfillUpdates)
+            notifyTableChanged("enrollments", "student_notifications", "quizzes", "resources", "announcements", "glossary_entries")
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -1207,20 +1197,24 @@ class SvtRepository(private val db: FirebaseFirestore) {
     }
 
     suspend fun rejectStudentEnrollment(enrollment: Enrollment) {
-        requireUserId()
-        val enrollRef = db.collection("enrollments").document(enrollment.studentId)
+        val uid = requireUserId()
+        val nowIso = SvtTimestamp.nowIsoString()
         try {
-            enrollRef.update(
-                mapOf(
-                    "status" to "rejected",
-                    "validatedAt" to FieldValue.serverTimestamp(),
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            ).await()
+            client.postgrest.from("enrollments").update({
+                set("status", "rejected")
+                set("validated_at", nowIso)
+                set("updated_at", nowIso)
+            }) {
+                filter {
+                    eq("id", enrollment.studentId)
+                    eq("teacher_id", uid)
+                }
+            }
+            notifyTableChanged("enrollments")
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.UPDATE, enrollRef.path)
+            handleFirestoreError(e, OperationType.UPDATE, "enrollments/${enrollment.studentId}")
             throw e
         }
     }
@@ -1228,75 +1222,97 @@ class SvtRepository(private val db: FirebaseFirestore) {
     suspend fun deleteStudentFromClass(enrollment: Enrollment) {
         val uid = requireUserId()
         val studentId = enrollment.studentId
+        val nowIso = SvtTimestamp.nowIsoString()
         try {
-            val criticalOps = mutableListOf<(WriteBatch) -> Unit>()
-            criticalOps += { batch -> batch.delete(db.collection("enrollments").document(studentId)) }
+            client.postgrest.from("quiz_attempts").delete {
+                filter {
+                    eq("teacher_id", uid)
+                    eq("student_id", studentId)
+                }
+            }
+            client.postgrest.from("video_tracking").delete {
+                filter {
+                    eq("teacher_id", uid)
+                    eq("student_id", studentId)
+                }
+            }
+            client.postgrest.from("private_messages").delete {
+                filter {
+                    eq("teacher_id", uid)
+                    eq("student_id", studentId)
+                }
+            }
+            client.postgrest.from("class_rosters").delete {
+                filter {
+                    eq("teacher_id", uid)
+                    eq("class_id", enrollment.classId)
+                    eq("student_uid", studentId)
+                }
+            }
+            client.postgrest.from("enrollments").delete {
+                filter {
+                    eq("id", studentId)
+                    eq("teacher_id", uid)
+                }
+            }
 
-            val studentOwnedCollections = listOf(
+            // Remove studentId from approved_student_ids on teacher class content & glossary
+            runCatching {
+                val quizzes = client.postgrest.from("quizzes")
+                    .select { filter { eq("teacher_id", uid); eq("class_id", enrollment.classId) } }
+                    .decodeList<Quiz>()
+                quizzes.filter { studentId in it.approvedStudentIds }.forEach { q ->
+                    client.postgrest.from("quizzes").update({
+                        set("approved_student_ids", q.approvedStudentIds.filterNot { it == studentId })
+                        set("updated_at", nowIso)
+                    }) { filter { eq("id", q.id) } }
+                }
+            }
+            runCatching {
+                val resources = client.postgrest.from("resources")
+                    .select { filter { eq("teacher_id", uid); eq("class_id", enrollment.classId) } }
+                    .decodeList<CourseResource>()
+                resources.filter { studentId in it.approvedStudentIds }.forEach { r ->
+                    client.postgrest.from("resources").update({
+                        set("approved_student_ids", r.approvedStudentIds.filterNot { it == studentId })
+                        set("updated_at", nowIso)
+                    }) { filter { eq("id", r.id) } }
+                }
+            }
+            runCatching {
+                val announcements = client.postgrest.from("announcements")
+                    .select { filter { eq("teacher_id", uid); eq("class_id", enrollment.classId) } }
+                    .decodeList<Announcement>()
+                announcements.filter { studentId in it.approvedStudentIds }.forEach { a ->
+                    client.postgrest.from("announcements").update({
+                        set("approved_student_ids", a.approvedStudentIds.filterNot { it == studentId })
+                        set("updated_at", nowIso)
+                    }) { filter { eq("id", a.id) } }
+                }
+            }
+            runCatching {
+                val glossary = client.postgrest.from("glossary_entries")
+                    .select { filter { eq("teacher_id", uid) } }
+                    .decodeList<CustomGlossaryEntry>()
+                glossary.filter { studentId in it.approvedStudentIds }.forEach { g ->
+                    client.postgrest.from("glossary_entries").update({
+                        set("approved_student_ids", g.approvedStudentIds.filterNot { it == studentId })
+                        set("updated_at", nowIso)
+                    }) { filter { eq("id", g.id) } }
+                }
+            }
+
+            notifyTableChanged(
+                "enrollments",
                 "quiz_attempts",
                 "video_tracking",
-                "private_messages"
+                "private_messages",
+                "class_rosters",
+                "quizzes",
+                "resources",
+                "announcements",
+                "glossary_entries"
             )
-            for (col in studentOwnedCollections) {
-                val docs = db.collection(col)
-                    .whereEqualTo("teacherId", uid)
-                    .whereEqualTo("studentId", studentId)
-                    .get()
-                    .await()
-                for (doc in docs.documents) {
-                    val docRef = doc.reference
-                    criticalOps += { batch -> batch.delete(docRef) }
-                }
-            }
-
-            val rosterDocs = db.collection("class_rosters")
-                .whereEqualTo("teacherId", uid)
-                .whereEqualTo("classId", enrollment.classId)
-                .whereEqualTo("studentUid", studentId)
-                .get()
-                .await()
-            for (doc in rosterDocs.documents) {
-                val docRef = doc.reference
-                criticalOps += { batch -> batch.delete(docRef) }
-            }
-            commitWriteOpsChunked(criticalOps)
-
-            val backfillUpdates = mutableListOf<Pair<com.google.firebase.firestore.DocumentReference, Map<String, Any>>>()
-            val classScopedCollections = listOf("quizzes", "resources", "announcements")
-            for (col in classScopedCollections) {
-                val docs = db.collection(col)
-                    .whereEqualTo("teacherId", uid)
-                    .whereEqualTo("classId", enrollment.classId)
-                    .get()
-                    .await()
-                for (doc in docs.documents) {
-                    if (col == "resources" && !isDocSafeForResourceUpdate(doc)) continue
-                    val existingIds = (doc.get("approvedStudentIds") as? List<*>)
-                        ?.mapNotNull { it as? String }
-                        .orEmpty()
-                    if (studentId !in existingIds) continue
-                    backfillUpdates += doc.reference to mapOf(
-                        "approvedStudentIds" to FieldValue.arrayRemove(studentId),
-                        "updatedAt" to FieldValue.serverTimestamp()
-                    )
-                }
-            }
-
-            val glossaryDocs = db.collection("glossary_entries")
-                .whereEqualTo("teacherId", uid)
-                .get()
-                .await()
-            for (doc in glossaryDocs.documents) {
-                val existingIds = (doc.get("approvedStudentIds") as? List<*>)
-                    ?.mapNotNull { it as? String }
-                    .orEmpty()
-                if (studentId !in existingIds) continue
-                backfillUpdates += doc.reference to mapOf(
-                    "approvedStudentIds" to FieldValue.arrayRemove(studentId),
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            }
-            commitBackfillOpsSafely(backfillUpdates)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -1308,52 +1324,59 @@ class SvtRepository(private val db: FirebaseFirestore) {
     // ---------------------------------------------------------
     // 4. Quizzes & Timed Attempts
     // ---------------------------------------------------------
-    fun observeTeacherQuizzes(teacherId: String): Flow<List<Quiz>> = flow {
-        db.collection("quizzes")
-            .whereEqualTo("teacherId", teacherId)
-            .snapshots()
-            .map { snapshot ->
-                snapshot.toObjects(Quiz::class.java, ServerTimestampBehavior.ESTIMATE)
-                    .sortedByDescending { it.createdAt ?: Timestamp(0, 0) }
+    fun observeTeacherQuizzes(teacherId: String): Flow<List<Quiz>> = observeOnDemandTable(
+        table = "quizzes",
+        op = OperationType.LIST,
+        path = "quizzes"
+    ) {
+        client.postgrest.from("quizzes")
+            .select {
+                filter { eq("teacher_id", teacherId) }
             }
-            .logFirestoreErrors(OperationType.LIST, "quizzes", teacherId)
-            .collect { emit(it) }
+            .decodeList<Quiz>()
+            .sortedByDescending { it.createdAt ?: SvtTimestamp(0L, 0) }
     }
 
-    fun observeStudentQuizzes(classId: String): Flow<List<Quiz>> = flow {
-        db.collection("quizzes")
-            .whereEqualTo("classId", classId)
-            .snapshots()
-            .map { snapshot ->
-                snapshot.toObjects(Quiz::class.java, ServerTimestampBehavior.ESTIMATE)
-                    .sortedByDescending { it.createdAt ?: Timestamp(0, 0) }
+    fun observeStudentQuizzes(classId: String): Flow<List<Quiz>> = observeOnDemandTable(
+        table = "quizzes",
+        op = OperationType.LIST,
+        path = "quizzes"
+    ) {
+        client.postgrest.from("quizzes")
+            .select {
+                filter {
+                    eq("class_id", classId)
+                    eq("is_published", true)
+                }
             }
-            .logFirestoreErrors(OperationType.LIST, "quizzes", classId)
-            .collect { emit(it) }
+            .decodeList<Quiz>()
+            .sortedByDescending { it.createdAt ?: SvtTimestamp(0L, 0) }
     }
 
-    fun observeTeacherAttempts(teacherId: String): Flow<List<QuizAttempt>> = flow {
-        db.collection("quiz_attempts")
-            .whereEqualTo("teacherId", teacherId)
-            .snapshots()
-            .map { snapshot ->
-                snapshot.toObjects(QuizAttempt::class.java, ServerTimestampBehavior.ESTIMATE)
-                    .sortedByDescending { it.completedAt ?: Timestamp(0, 0) }
+    fun observeTeacherAttempts(teacherId: String): Flow<List<QuizAttempt>> = observeOnDemandTable(
+        table = "quiz_attempts",
+        op = OperationType.LIST,
+        path = "quiz_attempts"
+    ) {
+        client.postgrest.from("quiz_attempts")
+            .select {
+                filter { eq("teacher_id", teacherId) }
             }
-            .logFirestoreErrors(OperationType.LIST, "quiz_attempts", teacherId)
-            .collect { emit(it) }
+            .decodeList<QuizAttempt>()
+            .sortedByDescending { it.completedAt ?: SvtTimestamp(0L, 0) }
     }
 
-    fun observeStudentAttempts(studentId: String): Flow<List<QuizAttempt>> = flow {
-        db.collection("quiz_attempts")
-            .whereEqualTo("studentId", studentId)
-            .snapshots()
-            .map { snapshot ->
-                snapshot.toObjects(QuizAttempt::class.java, ServerTimestampBehavior.ESTIMATE)
-                    .sortedByDescending { it.completedAt ?: Timestamp(0, 0) }
+    fun observeStudentAttempts(studentId: String): Flow<List<QuizAttempt>> = observeOnDemandTable(
+        table = "quiz_attempts",
+        op = OperationType.LIST,
+        path = "quiz_attempts"
+    ) {
+        client.postgrest.from("quiz_attempts")
+            .select {
+                filter { eq("student_id", studentId) }
             }
-            .logFirestoreErrors(OperationType.LIST, "quiz_attempts", studentId)
-            .collect { emit(it) }
+            .decodeList<QuizAttempt>()
+            .sortedByDescending { it.completedAt ?: SvtTimestamp(0L, 0) }
     }
 
     suspend fun createQuizForClass(
@@ -1368,81 +1391,80 @@ class SvtRepository(private val db: FirebaseFirestore) {
         isDownloadable: Boolean = false
     ): String {
         val uid = requireUserId()
-        val quizRef = db.collection("quizzes").document()
+        val quizId = "qcm_${UUID.randomUUID().toString().replace("-", "").take(10)}"
         val cleanTitle = clampMinMax(title, "QCM SVT", 2, 200)
         val cleanDesc = description.trim().take(1000)
         val cleanChapter = chapterSvt.trim().ifBlank { "SVT" }.take(150)
         val cleanNotifTitle = notifTitle.trim().ifBlank { cleanTitle }.take(200)
         val cleanNotifBody = notifBody.trim().ifBlank { cleanTitle }.take(1000)
-        val questionMaps = questions.take(20).map { q ->
-            buildMap<String, Any> {
-                put("questionText", q.questionText.trim())
-                put("options", q.options.map { it.trim() })
-                put("correctIndex", q.correctIndex)
-                put("explanation", q.explanation.trim())
-                val cleanImg = q.imageUrl.trim()
-                if (cleanImg.isNotBlank()) {
-                    put("imageUrl", cleanImg)
-                }
-            }
+        val cleanQuestions = questions.take(20).map { q ->
+            q.copy(
+                questionText = q.questionText.trim(),
+                options = q.options.map { it.trim() },
+                explanation = q.explanation.trim(),
+                imageUrl = q.imageUrl.trim()
+            )
         }
-        val payload = mapOf(
-            "classId" to classId,
-            "teacherId" to uid,
-            "title" to cleanTitle,
-            "description" to cleanDesc,
-            "chapterSvt" to cleanChapter,
-            "questions" to questionMaps,
-            "approvedStudentIds" to approvedStudentIds.distinct().take(100),
-            "isPublished" to true,
-            "isDownloadable" to isDownloadable,
-            "createdAt" to FieldValue.serverTimestamp(),
-            "updatedAt" to FieldValue.serverTimestamp()
+        val cleanStudents = approvedStudentIds.distinct().take(500)
+        val now = SvtTimestamp.now()
+        val quiz = Quiz(
+            id = quizId,
+            classId = classId,
+            teacherId = uid,
+            title = cleanTitle,
+            description = cleanDesc,
+            chapterSvt = cleanChapter,
+            questions = cleanQuestions,
+            approvedStudentIds = cleanStudents,
+            isPublished = true,
+            isDownloadable = isDownloadable,
+            createdAt = now,
+            updatedAt = now
         )
         try {
-            val ops = mutableListOf<(WriteBatch) -> Unit>()
-            ops += { batch -> batch.set(quizRef, payload) }
-            for (studentId in approvedStudentIds.distinct()) {
-                val notifRef = db.collection("student_notifications").document()
-                ops += { batch ->
-                    batch.set(
-                        notifRef,
-                        mapOf(
-                            "studentId" to studentId,
-                            "teacherId" to uid,
-                            "type" to "quiz",
-                            "title" to cleanNotifTitle,
-                            "body" to cleanNotifBody,
-                            "isRead" to false,
-                            "createdAt" to FieldValue.serverTimestamp()
-                        )
+            client.postgrest.from("quizzes").insert(quiz)
+            if (cleanStudents.isNotEmpty()) {
+                val notifs = cleanStudents.map { studentId ->
+                    StudentNotification(
+                        id = "notif_${UUID.randomUUID().toString().replace("-", "").take(12)}",
+                        studentId = studentId,
+                        teacherId = uid,
+                        type = "quiz",
+                        title = cleanNotifTitle,
+                        body = cleanNotifBody,
+                        isRead = false,
+                        createdAt = now
                     )
                 }
+                client.postgrest.from("student_notifications").insert(notifs)
             }
-            commitWriteOpsChunked(ops)
-            return quizRef.id
+            notifyTableChanged("quizzes", "student_notifications")
+            return quizId
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.CREATE, quizRef.path)
+            handleFirestoreError(e, OperationType.CREATE, "quizzes/$quizId")
             throw e
         }
     }
 
     suspend fun updateQuizDownloadable(quizId: String, isDownloadable: Boolean) {
-        requireUserId()
-        val docRef = db.collection("quizzes").document(quizId)
+        val uid = requireUserId()
         try {
-            docRef.update(
-                mapOf(
-                    "isDownloadable" to isDownloadable,
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            ).await()
+            client.postgrest.from("quizzes").update({
+                set("is_downloadable", isDownloadable)
+                set("updated_at", SvtTimestamp.nowIsoString())
+            }) {
+                filter {
+                    eq("id", quizId)
+                    eq("teacher_id", uid)
+                }
+            }
+            notifyTableChanged("quizzes")
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.UPDATE, docRef.path)
+            handleFirestoreError(e, OperationType.UPDATE, "quizzes/$quizId")
             throw e
         }
     }
@@ -1451,21 +1473,19 @@ class SvtRepository(private val db: FirebaseFirestore) {
         val uid = requireUserId()
         if (quiz.id.isBlank()) return
         try {
-            val refsToDelete = mutableListOf(
-                db.collection("quizzes").document(quiz.id)
-            )
-            val attemptSnaps = db.collection("quiz_attempts")
-                .whereEqualTo("teacherId", uid)
-                .whereEqualTo("quizId", quiz.id)
-                .get()
-                .await()
-            refsToDelete.addAll(attemptSnaps.documents.map { it.reference })
-
-            refsToDelete.chunked(400).forEach { group ->
-                val batch = db.batch()
-                group.forEach { batch.delete(it) }
-                batch.commit().await()
+            client.postgrest.from("quiz_attempts").delete {
+                filter {
+                    eq("teacher_id", uid)
+                    eq("quiz_id", quiz.id)
+                }
             }
+            client.postgrest.from("quizzes").delete {
+                filter {
+                    eq("id", quiz.id)
+                    eq("teacher_id", uid)
+                }
+            }
+            notifyTableChanged("quizzes", "quiz_attempts")
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -1500,53 +1520,41 @@ class SvtRepository(private val db: FirebaseFirestore) {
         val safeQuizTitle = quiz.title.trim().ifBlank { "QCM SVT" }.take(200)
         val safeStudentName = studentName.trim().ifBlank { "Élève" }.take(100)
         val safeDuration = totalDurationSeconds.coerceIn(0L, 86400L)
-
-        val attemptRef = if (!attemptId.isNullOrBlank()) {
-            db.collection("quiz_attempts").document(sanitizeId(attemptId, 128))
+        val safeId = if (!attemptId.isNullOrBlank()) {
+            sanitizeId(attemptId, 128)
         } else {
-            db.collection("quiz_attempts").document()
+            "att_${UUID.randomUUID().toString().replace("-", "").take(12)}"
         }
-        val answerMaps = answersRecords.map { rec ->
-            mapOf(
-                "questionIndex" to rec.questionIndex,
-                "selectedIndex" to rec.selectedIndex,
-                "isCorrect" to rec.isCorrect,
-                "timeSpentSeconds" to rec.timeSpentSeconds
-            )
-        }
-        val payload = mapOf(
-            "quizId" to quiz.id,
-            "quizTitle" to safeQuizTitle,
-            "classId" to quiz.classId,
-            "teacherId" to quiz.teacherId,
-            "studentId" to uid,
-            "studentName" to safeStudentName,
-            "score" to score,
-            "maxScore" to maxScore,
-            "totalDurationSeconds" to safeDuration,
-            "answers" to answerMaps,
-            "completedAt" to FieldValue.serverTimestamp(),
-            "createdAt" to FieldValue.serverTimestamp()
+        val now = SvtTimestamp.now()
+        val attempt = QuizAttempt(
+            id = safeId,
+            quizId = quiz.id,
+            quizTitle = safeQuizTitle,
+            classId = quiz.classId,
+            teacherId = quiz.teacherId,
+            studentId = uid,
+            studentName = safeStudentName,
+            score = score,
+            maxScore = maxScore,
+            totalDurationSeconds = safeDuration,
+            answers = answersRecords,
+            completedAt = now,
+            createdAt = now
         )
         try {
-            attemptRef.set(payload).await()
-            return QuizAttempt(
-                id = attemptRef.id,
-                quizId = quiz.id,
-                quizTitle = safeQuizTitle,
-                classId = quiz.classId,
-                teacherId = quiz.teacherId,
-                studentId = uid,
-                studentName = safeStudentName,
-                score = score,
-                maxScore = maxScore,
-                totalDurationSeconds = safeDuration,
-                answers = answersRecords
-            )
+            client.postgrest.from("quiz_attempts").insert(attempt)
+            notifyTableChanged("quiz_attempts")
+            return attempt
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.CREATE, attemptRef.path)
+            val restErr = generateSequence<Throwable>(e) { it.cause }
+                .filterIsInstance<PostgrestRestException>()
+                .firstOrNull()
+            if (restErr?.code == "23505") {
+                return attempt
+            }
+            handleFirestoreError(e, OperationType.CREATE, "quiz_attempts/$safeId")
             throw e
         }
     }
@@ -1565,121 +1573,105 @@ class SvtRepository(private val db: FirebaseFirestore) {
     ): QuizAttempt {
         val uid = requireUserId()
         val safeAttemptId = sanitizeId(attemptId, 128)
-        val attemptRef = db.collection("quiz_attempts").document(safeAttemptId)
         val safeQuizTitle = quizTitle.trim().ifBlank { "QCM SVT" }.take(200)
         val safeStudentName = studentName.trim().ifBlank { "Élève" }.take(100)
         val safeMaxScore = maxScore.coerceIn(1.0, 1000.0)
         val safeScore = score.coerceIn(0.0, safeMaxScore)
         val safeDuration = totalDurationSeconds.coerceIn(0L, 86400L)
         val safeAnswers = answers.take(20)
+        val now = SvtTimestamp.now()
+        val attempt = QuizAttempt(
+            id = safeAttemptId,
+            quizId = quizId,
+            quizTitle = safeQuizTitle,
+            classId = classId,
+            teacherId = teacherId,
+            studentId = uid,
+            studentName = safeStudentName,
+            score = safeScore,
+            maxScore = safeMaxScore,
+            totalDurationSeconds = safeDuration,
+            answers = safeAnswers,
+            completedAt = now,
+            createdAt = now
+        )
         try {
-            val existing = runCatching { attemptRef.get().await() }.getOrNull()
-            if (existing != null && existing.exists()) {
-                return QuizAttempt(
-                    id = safeAttemptId,
-                    quizId = quizId,
-                    quizTitle = safeQuizTitle,
-                    classId = classId,
-                    teacherId = teacherId,
-                    studentId = uid,
-                    studentName = safeStudentName,
-                    score = safeScore,
-                    maxScore = safeMaxScore,
-                    totalDurationSeconds = safeDuration,
-                    answers = safeAnswers
-                )
+            val existing = runCatching {
+                client.postgrest.from("quiz_attempts")
+                    .select { filter { eq("id", safeAttemptId) } }
+                    .decodeSingleOrNull<QuizAttempt>()
+            }.getOrNull()
+            if (existing != null) {
+                return existing
             }
-            val answerMaps = safeAnswers.map { rec ->
-                mapOf(
-                    "questionIndex" to rec.questionIndex,
-                    "selectedIndex" to rec.selectedIndex,
-                    "isCorrect" to rec.isCorrect,
-                    "timeSpentSeconds" to rec.timeSpentSeconds
-                )
-            }
-            val payload = mapOf(
-                "quizId" to quizId,
-                "quizTitle" to safeQuizTitle,
-                "classId" to classId,
-                "teacherId" to teacherId,
-                "studentId" to uid,
-                "studentName" to safeStudentName,
-                "score" to safeScore,
-                "maxScore" to safeMaxScore,
-                "totalDurationSeconds" to safeDuration,
-                "answers" to answerMaps,
-                "completedAt" to FieldValue.serverTimestamp(),
-                "createdAt" to FieldValue.serverTimestamp()
-            )
-            attemptRef.set(payload).await()
-            return QuizAttempt(
-                id = safeAttemptId,
-                quizId = quizId,
-                quizTitle = safeQuizTitle,
-                classId = classId,
-                teacherId = teacherId,
-                studentId = uid,
-                studentName = safeStudentName,
-                score = safeScore,
-                maxScore = safeMaxScore,
-                totalDurationSeconds = safeDuration,
-                answers = safeAnswers
-            )
+            client.postgrest.from("quiz_attempts").insert(attempt)
+            notifyTableChanged("quiz_attempts")
+            return attempt
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.CREATE, attemptRef.path)
+            val restErr = generateSequence<Throwable>(e) { it.cause }
+                .filterIsInstance<PostgrestRestException>()
+                .firstOrNull()
+            if (restErr?.code == "23505") {
+                return attempt
+            }
+            handleFirestoreError(e, OperationType.CREATE, "quiz_attempts/$safeAttemptId")
             throw e
         }
     }
 
     // ---------------------------------------------------------
-    // 5. Resources & Video Tracking
+    // 5. Resources (Supabase Storage + Postgrest) & Video Tracking
     // ---------------------------------------------------------
-    fun observeTeacherResources(teacherId: String): Flow<List<CourseResource>> = flow {
-        db.collection("resources")
-            .whereEqualTo("teacherId", teacherId)
-            .snapshots()
-            .map { snapshot ->
-                snapshot.toObjects(CourseResource::class.java, ServerTimestampBehavior.ESTIMATE)
-                    .sortedByDescending { it.createdAt ?: Timestamp(0, 0) }
+    fun observeTeacherResources(teacherId: String): Flow<List<CourseResource>> = observeOnDemandTable(
+        table = "resources",
+        op = OperationType.LIST,
+        path = "resources"
+    ) {
+        client.postgrest.from("resources")
+            .select {
+                filter { eq("teacher_id", teacherId) }
             }
-            .logFirestoreErrors(OperationType.LIST, "resources", teacherId)
-            .collect { emit(it) }
+            .decodeList<CourseResource>()
+            .sortedByDescending { it.createdAt ?: SvtTimestamp(0L, 0) }
     }
 
-    fun observeStudentResources(classId: String): Flow<List<CourseResource>> = flow {
-        db.collection("resources")
-            .whereEqualTo("classId", classId)
-            .snapshots()
-            .map { snapshot ->
-                snapshot.toObjects(CourseResource::class.java, ServerTimestampBehavior.ESTIMATE)
-                    .sortedByDescending { it.createdAt ?: Timestamp(0, 0) }
+    fun observeStudentResources(classId: String): Flow<List<CourseResource>> = observeOnDemandTable(
+        table = "resources",
+        op = OperationType.LIST,
+        path = "resources"
+    ) {
+        client.postgrest.from("resources")
+            .select {
+                filter { eq("class_id", classId) }
             }
-            .logFirestoreErrors(OperationType.LIST, "resources", classId)
-            .collect { emit(it) }
+            .decodeList<CourseResource>()
+            .sortedByDescending { it.createdAt ?: SvtTimestamp(0L, 0) }
     }
 
-    fun observeTeacherVideoTracking(teacherId: String): Flow<List<VideoTracking>> = flow {
-        db.collection("video_tracking")
-            .whereEqualTo("teacherId", teacherId)
-            .snapshots()
-            .map { snapshot ->
-                snapshot.toObjects(VideoTracking::class.java, ServerTimestampBehavior.ESTIMATE)
+    fun observeTeacherVideoTracking(teacherId: String): Flow<List<VideoTracking>> = observeOnDemandTable(
+        table = "video_tracking",
+        op = OperationType.LIST,
+        path = "video_tracking"
+    ) {
+        client.postgrest.from("video_tracking")
+            .select {
+                filter { eq("teacher_id", teacherId) }
             }
-            .logFirestoreErrors(OperationType.LIST, "video_tracking", teacherId)
-            .collect { emit(it) }
+            .decodeList<VideoTracking>()
     }
 
-    fun observeStudentVideoTracking(studentId: String): Flow<List<VideoTracking>> = flow {
-        db.collection("video_tracking")
-            .whereEqualTo("studentId", studentId)
-            .snapshots()
-            .map { snapshot ->
-                snapshot.toObjects(VideoTracking::class.java, ServerTimestampBehavior.ESTIMATE)
+    fun observeStudentVideoTracking(studentId: String): Flow<List<VideoTracking>> = observeOnDemandTable(
+        table = "video_tracking",
+        op = OperationType.LIST,
+        path = "video_tracking"
+    ) {
+        client.postgrest.from("video_tracking")
+            .select {
+                filter { eq("student_id", studentId) }
             }
-            .logFirestoreErrors(OperationType.LIST, "video_tracking", studentId)
-            .collect { emit(it) }
+            .decodeList<VideoTracking>()
     }
 
     suspend fun createResource(
@@ -1695,51 +1687,51 @@ class SvtRepository(private val db: FirebaseFirestore) {
         isDownloadable: Boolean = false
     ): String {
         val uid = requireUserId()
-        val resRef = db.collection("resources").document()
+        val resId = "res_${UUID.randomUUID().toString().replace("-", "").take(10)}"
         val cleanTitle = clampMinMax(title, "Ressource SVT", 2, 200)
         val cleanDesc = description.trim().take(1000)
         val cleanUrl = fileUrl.trim().take(1000)
         val cleanNotifTitle = notifTitle.trim().ifBlank { cleanTitle }.take(200)
         val cleanNotifBody = notifBody.trim().ifBlank { cleanTitle }.take(1000)
-        val payload = mapOf(
-            "classId" to classId,
-            "teacherId" to uid,
-            "title" to cleanTitle,
-            "description" to cleanDesc,
-            "type" to type,
-            "fileUrl" to cleanUrl,
-            "durationSeconds" to durationSeconds.coerceIn(0L, 86400L),
-            "approvedStudentIds" to approvedStudentIds.distinct().take(100),
-            "isDownloadable" to isDownloadable,
-            "createdAt" to FieldValue.serverTimestamp(),
-            "updatedAt" to FieldValue.serverTimestamp()
+        val cleanStudents = approvedStudentIds.distinct().take(500)
+        val now = SvtTimestamp.now()
+        val resource = CourseResource(
+            id = resId,
+            classId = classId,
+            teacherId = uid,
+            title = cleanTitle,
+            description = cleanDesc,
+            type = type,
+            fileUrl = cleanUrl,
+            durationSeconds = durationSeconds.coerceIn(0L, 86400L),
+            approvedStudentIds = cleanStudents,
+            isDownloadable = isDownloadable,
+            createdAt = now,
+            updatedAt = now
         )
         try {
-            val ops = mutableListOf<(WriteBatch) -> Unit>()
-            ops += { batch -> batch.set(resRef, payload) }
-            for (studentId in approvedStudentIds.distinct()) {
-                val notifRef = db.collection("student_notifications").document()
-                ops += { batch ->
-                    batch.set(
-                        notifRef,
-                        mapOf(
-                            "studentId" to studentId,
-                            "teacherId" to uid,
-                            "type" to "resource",
-                            "title" to cleanNotifTitle,
-                            "body" to cleanNotifBody,
-                            "isRead" to false,
-                            "createdAt" to FieldValue.serverTimestamp()
-                        )
+            client.postgrest.from("resources").insert(resource)
+            if (cleanStudents.isNotEmpty()) {
+                val notifs = cleanStudents.map { studentId ->
+                    StudentNotification(
+                        id = "notif_${UUID.randomUUID().toString().replace("-", "").take(12)}",
+                        studentId = studentId,
+                        teacherId = uid,
+                        type = "resource",
+                        title = cleanNotifTitle,
+                        body = cleanNotifBody,
+                        isRead = false,
+                        createdAt = now
                     )
                 }
+                client.postgrest.from("student_notifications").insert(notifs)
             }
-            commitWriteOpsChunked(ops)
-            return resRef.id
+            notifyTableChanged("resources", "student_notifications")
+            return resId
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.CREATE, resRef.path)
+            handleFirestoreError(e, OperationType.CREATE, "resources/$resId")
             throw e
         }
     }
@@ -1802,93 +1794,73 @@ class SvtRepository(private val db: FirebaseFirestore) {
             bytes to extResolved
         }
 
-        val resRef = db.collection("resources").document()
-        val resourceId = resRef.id
-        val chunkSize = 600 * 1024
-        val chunks = mutableListOf<ByteArray>()
-        var offset = 0
-        while (offset < fileBytes.size) {
-            val end = minOf(offset + chunkSize, fileBytes.size)
-            chunks.add(fileBytes.copyOfRange(offset, end))
-            offset = end
-        }
-        val totalChunks = chunks.size
-        val createdChunkRefs = mutableListOf<com.google.firebase.firestore.DocumentReference>()
+        val resourceId = "res_${UUID.randomUUID().toString().replace("-", "").take(10)}"
+        val safeExt = ext.replace(Regex("[^a-z0-9]"), "").ifBlank { "bin" }
+        val storagePath = "$uid/$resourceId.$safeExt"
+        val bucket = client.storage.from(COURSE_RESOURCES_BUCKET)
 
         try {
-            // Upload chunks in batches of 8 (each batch <= ~4.8 MiB, well under Firestore 10 MiB write limit)
-            chunks.withIndex().chunked(8).forEach { group ->
-                val chunkBatch = db.batch()
-                group.forEach { (idx, chunkBytes) ->
-                    val chunkRef = db.collection("resource_chunks").document("${resourceId}_$idx")
-                    createdChunkRefs.add(chunkRef)
-                    chunkBatch.set(
-                        chunkRef,
-                        mapOf(
-                            "resourceId" to resourceId,
-                            "classId" to classId,
-                            "teacherId" to uid,
-                            "chunkIndex" to idx,
-                            "totalChunks" to totalChunks,
-                            "data" to Blob.fromBytes(chunkBytes),
-                            "createdAt" to FieldValue.serverTimestamp()
-                        )
-                    )
-                }
-                chunkBatch.commit().await()
+            bucket.upload(path = storagePath, data = fileBytes) {
+                upsert = true
             }
+            val publicUrl = bucket.publicUrl(storagePath).trim().take(1000)
 
-            val chunkSchemeUrl = "${OfflineStorageManager.FIRESTORE_CHUNK_SCHEME}://${OfflineStorageManager.FIRESTORE_CHUNK_HOST}/$resourceId?ext=$ext"
             val cleanTitle = clampMinMax(title, "Ressource SVT", 2, 200)
             val cleanDesc = description.trim().take(1000)
             val cleanNotifTitle = notifTitle.trim().ifBlank { cleanTitle }.take(200)
             val cleanNotifBody = notifBody.trim().ifBlank { cleanTitle }.take(1000)
-            val payload = mapOf(
-                "classId" to classId,
-                "teacherId" to uid,
-                "title" to cleanTitle,
-                "description" to cleanDesc,
-                "type" to type,
-                "fileUrl" to chunkSchemeUrl.take(1000),
-                "durationSeconds" to durationSeconds.coerceIn(0L, 86400L),
-                "approvedStudentIds" to approvedStudentIds.distinct().take(100),
-                "isDownloadable" to isDownloadable,
-                "createdAt" to FieldValue.serverTimestamp(),
-                "updatedAt" to FieldValue.serverTimestamp()
+            val cleanStudents = approvedStudentIds.distinct().take(500)
+            val now = SvtTimestamp.now()
+
+            val resource = CourseResource(
+                id = resourceId,
+                classId = classId,
+                teacherId = uid,
+                title = cleanTitle,
+                description = cleanDesc,
+                type = type,
+                fileUrl = publicUrl,
+                durationSeconds = durationSeconds.coerceIn(0L, 86400L),
+                approvedStudentIds = cleanStudents,
+                isDownloadable = isDownloadable,
+                createdAt = now,
+                updatedAt = now
             )
-            val ops = mutableListOf<(WriteBatch) -> Unit>()
-            ops += { batch -> batch.set(resRef, payload) }
-            for (studentId in approvedStudentIds.distinct()) {
-                val notifRef = db.collection("student_notifications").document()
-                ops += { batch ->
-                    batch.set(
-                        notifRef,
-                        mapOf(
-                            "studentId" to studentId,
-                            "teacherId" to uid,
-                            "type" to "resource",
-                            "title" to cleanNotifTitle,
-                            "body" to cleanNotifBody,
-                            "isRead" to false,
-                            "createdAt" to FieldValue.serverTimestamp()
-                        )
+            client.postgrest.from("resources").insert(resource)
+            if (cleanStudents.isNotEmpty()) {
+                val notifs = cleanStudents.map { studentId ->
+                    StudentNotification(
+                        id = "notif_${UUID.randomUUID().toString().replace("-", "").take(12)}",
+                        studentId = studentId,
+                        teacherId = uid,
+                        type = "resource",
+                        title = cleanNotifTitle,
+                        body = cleanNotifBody,
+                        isRead = false,
+                        createdAt = now
                     )
                 }
+                client.postgrest.from("student_notifications").insert(notifs)
             }
-            commitWriteOpsChunked(ops)
+            notifyTableChanged("resources", "student_notifications")
             return resourceId
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            createdChunkRefs.chunked(200).forEach { group ->
-                runCatching {
-                    val cleanup = db.batch()
-                    group.forEach { cleanup.delete(it) }
-                    cleanup.commit().await()
-                }
-            }
-            handleFirestoreError(e, OperationType.CREATE, resRef.path)
+            runCatching { bucket.delete(storagePath) }
+            handleFirestoreError(e, OperationType.CREATE, "resources/$resourceId")
             throw e
+        }
+    }
+
+    private suspend fun deleteStorageObjectForResource(fileUrl: String) {
+        val marker = "/storage/v1/object/public/$COURSE_RESOURCES_BUCKET/"
+        val idx = fileUrl.indexOf(marker)
+        if (idx >= 0) {
+            val objectPath = fileUrl.substring(idx + marker.length).substringBefore('?')
+            if (objectPath.isNotBlank()) {
+                runCatching { client.storage.from(COURSE_RESOURCES_BUCKET).delete(objectPath) }
+            }
         }
     }
 
@@ -1896,28 +1868,20 @@ class SvtRepository(private val db: FirebaseFirestore) {
         val uid = requireUserId()
         if (resource.id.isBlank()) return
         try {
-            val refsToDelete = mutableListOf(
-                db.collection("resources").document(resource.id)
-            )
-            val chunkSnaps = db.collection("resource_chunks")
-                .whereEqualTo("teacherId", uid)
-                .whereEqualTo("resourceId", resource.id)
-                .get()
-                .await()
-            refsToDelete.addAll(chunkSnaps.documents.map { it.reference })
-
-            val trackingSnaps = db.collection("video_tracking")
-                .whereEqualTo("teacherId", uid)
-                .whereEqualTo("resourceId", resource.id)
-                .get()
-                .await()
-            refsToDelete.addAll(trackingSnaps.documents.map { it.reference })
-
-            refsToDelete.chunked(400).forEach { group ->
-                val batch = db.batch()
-                group.forEach { batch.delete(it) }
-                batch.commit().await()
+            deleteStorageObjectForResource(resource.fileUrl)
+            client.postgrest.from("video_tracking").delete {
+                filter {
+                    eq("teacher_id", uid)
+                    eq("resource_id", resource.id)
+                }
             }
+            client.postgrest.from("resources").delete {
+                filter {
+                    eq("id", resource.id)
+                    eq("teacher_id", uid)
+                }
+            }
+            notifyTableChanged("resources", "video_tracking")
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -1927,19 +1891,22 @@ class SvtRepository(private val db: FirebaseFirestore) {
     }
 
     suspend fun updateResourceDownloadable(resourceId: String, isDownloadable: Boolean) {
-        requireUserId()
-        val docRef = db.collection("resources").document(resourceId)
+        val uid = requireUserId()
         try {
-            docRef.update(
-                mapOf(
-                    "isDownloadable" to isDownloadable,
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            ).await()
+            client.postgrest.from("resources").update({
+                set("is_downloadable", isDownloadable)
+                set("updated_at", SvtTimestamp.nowIsoString())
+            }) {
+                filter {
+                    eq("id", resourceId)
+                    eq("teacher_id", uid)
+                }
+            }
+            notifyTableChanged("resources")
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.UPDATE, docRef.path)
+            handleFirestoreError(e, OperationType.UPDATE, "resources/$resourceId")
             throw e
         }
     }
@@ -1955,27 +1922,21 @@ class SvtRepository(private val db: FirebaseFirestore) {
     ): VideoTracking = videoTrackingMutex.withLock {
         val uid = requireUserId()
         val trackingId = "${resource.id}_$uid"
-        val docRef = db.collection("video_tracking").document(trackingId)
         val safeStudentName = studentName.trim().ifBlank { "Élève" }.take(100)
 
         try {
-            val docExists: Boolean
-            val remotePrevPos: Long
-            val remotePrevPct: Double
-            if (knownRemoteExists && existingTracking != null) {
-                docExists = true
-                remotePrevPos = existingTracking.maxPositionSeconds
-                remotePrevPct = existingTracking.watchedPercentage
+            val remoteSnap = if (knownRemoteExists && existingTracking != null) {
+                existingTracking
             } else {
-                val existingSnap = runCatching { docRef.get().await() }.getOrNull()
-                docExists = existingSnap?.exists() == true
-                remotePrevPos = if (docExists) {
-                    existingSnap?.getLong("maxPositionSeconds") ?: 0L
-                } else 0L
-                remotePrevPct = if (docExists) {
-                    existingSnap?.getDouble("watchedPercentage") ?: 0.0
-                } else 0.0
+                runCatching {
+                    client.postgrest.from("video_tracking")
+                        .select { filter { eq("id", trackingId) } }
+                        .decodeSingleOrNull<VideoTracking>()
+                }.getOrNull()
             }
+            val docExists = remoteSnap != null
+            val remotePrevPos = remoteSnap?.maxPositionSeconds ?: 0L
+            val remotePrevPct = remoteSnap?.watchedPercentage ?: 0.0
 
             val prevMax = maxOf(existingTracking?.maxPositionSeconds ?: 0L, remotePrevPos)
             val prevPct = maxOf(existingTracking?.watchedPercentage ?: 0.0, remotePrevPct)
@@ -1999,44 +1960,8 @@ class SvtRepository(private val db: FirebaseFirestore) {
                 )
             }
 
-            val createPayload = mapOf(
-                "resourceId" to resource.id,
-                "classId" to resource.classId,
-                "teacherId" to resource.teacherId,
-                "studentId" to uid,
-                "studentName" to safeStudentName,
-                "maxPositionSeconds" to maxPos,
-                "durationSeconds" to safeDuration,
-                "watchedPercentage" to pct,
-                "status" to status,
-                "lastWatchedAt" to FieldValue.serverTimestamp(),
-                "createdAt" to FieldValue.serverTimestamp(),
-                "updatedAt" to FieldValue.serverTimestamp()
-            )
-
-            if (!docExists) {
-                docRef.set(createPayload).await()
-            } else {
-                val updatePayload = mapOf(
-                    "studentName" to safeStudentName,
-                    "maxPositionSeconds" to maxPos,
-                    "durationSeconds" to safeDuration,
-                    "watchedPercentage" to pct,
-                    "status" to status,
-                    "lastWatchedAt" to FieldValue.serverTimestamp(),
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-                try {
-                    docRef.update(updatePayload).await()
-                } catch (e: FirebaseFirestoreException) {
-                    if (e.code == FirebaseFirestoreException.Code.NOT_FOUND) {
-                        docRef.set(createPayload).await()
-                    } else {
-                        throw e
-                    }
-                }
-            }
-            return@withLock VideoTracking(
+            val now = SvtTimestamp.now()
+            val tracking = VideoTracking(
                 id = trackingId,
                 resourceId = resource.id,
                 classId = resource.classId,
@@ -2046,12 +1971,19 @@ class SvtRepository(private val db: FirebaseFirestore) {
                 maxPositionSeconds = maxPos,
                 durationSeconds = safeDuration,
                 watchedPercentage = pct,
-                status = status
+                status = status,
+                lastWatchedAt = now,
+                createdAt = remoteSnap?.createdAt ?: now,
+                updatedAt = now
             )
+
+            client.postgrest.from("video_tracking").upsert(tracking)
+            notifyTableChanged("video_tracking")
+            return@withLock tracking
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.WRITE, docRef.path)
+            handleFirestoreError(e, OperationType.WRITE, "video_tracking/$trackingId")
             throw e
         }
     }
@@ -2076,28 +2008,30 @@ class SvtRepository(private val db: FirebaseFirestore) {
     // ---------------------------------------------------------
     // 6. Announcements
     // ---------------------------------------------------------
-    fun observeTeacherAnnouncements(teacherId: String): Flow<List<Announcement>> = flow {
-        db.collection("announcements")
-            .whereEqualTo("teacherId", teacherId)
-            .snapshots()
-            .map { snapshot ->
-                snapshot.toObjects(Announcement::class.java, ServerTimestampBehavior.ESTIMATE)
-                    .sortedByDescending { it.createdAt ?: Timestamp(0, 0) }
+    fun observeTeacherAnnouncements(teacherId: String): Flow<List<Announcement>> = observeOnDemandTable(
+        table = "announcements",
+        op = OperationType.LIST,
+        path = "announcements"
+    ) {
+        client.postgrest.from("announcements")
+            .select {
+                filter { eq("teacher_id", teacherId) }
             }
-            .logFirestoreErrors(OperationType.LIST, "announcements", teacherId)
-            .collect { emit(it) }
+            .decodeList<Announcement>()
+            .sortedByDescending { it.createdAt ?: SvtTimestamp(0L, 0) }
     }
 
-    fun observeStudentAnnouncements(classId: String): Flow<List<Announcement>> = flow {
-        db.collection("announcements")
-            .whereEqualTo("classId", classId)
-            .snapshots()
-            .map { snapshot ->
-                snapshot.toObjects(Announcement::class.java, ServerTimestampBehavior.ESTIMATE)
-                    .sortedByDescending { it.createdAt ?: Timestamp(0, 0) }
+    fun observeStudentAnnouncements(classId: String): Flow<List<Announcement>> = observeOnDemandTable(
+        table = "announcements",
+        op = OperationType.LIST,
+        path = "announcements"
+    ) {
+        client.postgrest.from("announcements")
+            .select {
+                filter { eq("class_id", classId) }
             }
-            .logFirestoreErrors(OperationType.LIST, "announcements", classId)
-            .collect { emit(it) }
+            .decodeList<Announcement>()
+            .sortedByDescending { it.createdAt ?: SvtTimestamp(0L, 0) }
     }
 
     suspend fun createAnnouncement(
@@ -2109,88 +2043,97 @@ class SvtRepository(private val db: FirebaseFirestore) {
         notifBody: String
     ) {
         val uid = requireUserId()
-        val annRef = db.collection("announcements").document()
+        val annId = "ann_${UUID.randomUUID().toString().replace("-", "").take(10)}"
         val cleanTitle = clampMinMax(title, "Annonce SVT", 2, 200)
         val cleanContent = content.trim().ifBlank { cleanTitle }.take(4000)
         val cleanNotifTitle = notifTitle.trim().ifBlank { cleanTitle }.take(200)
         val cleanNotifBody = notifBody.trim().ifBlank { cleanContent }.take(1000)
-        val payload = mapOf(
-            "classId" to classId,
-            "teacherId" to uid,
-            "title" to cleanTitle,
-            "content" to cleanContent,
-            "approvedStudentIds" to approvedStudentIds.distinct().take(100),
-            "createdAt" to FieldValue.serverTimestamp(),
-            "updatedAt" to FieldValue.serverTimestamp()
+        val cleanStudents = approvedStudentIds.distinct().take(500)
+        val now = SvtTimestamp.now()
+        val announcement = Announcement(
+            id = annId,
+            classId = classId,
+            teacherId = uid,
+            title = cleanTitle,
+            content = cleanContent,
+            approvedStudentIds = cleanStudents,
+            createdAt = now,
+            updatedAt = now
         )
         try {
-            val ops = mutableListOf<(WriteBatch) -> Unit>()
-            ops += { batch -> batch.set(annRef, payload) }
-            for (studentId in approvedStudentIds.distinct()) {
-                val notifRef = db.collection("student_notifications").document()
-                ops += { batch ->
-                    batch.set(
-                        notifRef,
-                        mapOf(
-                            "studentId" to studentId,
-                            "teacherId" to uid,
-                            "type" to "announcement",
-                            "title" to cleanNotifTitle,
-                            "body" to cleanNotifBody,
-                            "isRead" to false,
-                            "createdAt" to FieldValue.serverTimestamp()
-                        )
+            client.postgrest.from("announcements").insert(announcement)
+            if (cleanStudents.isNotEmpty()) {
+                val notifs = cleanStudents.map { studentId ->
+                    StudentNotification(
+                        id = "notif_${UUID.randomUUID().toString().replace("-", "").take(12)}",
+                        studentId = studentId,
+                        teacherId = uid,
+                        type = "announcement",
+                        title = cleanNotifTitle,
+                        body = cleanNotifBody,
+                        isRead = false,
+                        createdAt = now
                     )
                 }
+                client.postgrest.from("student_notifications").insert(notifs)
             }
-            commitWriteOpsChunked(ops)
+            notifyTableChanged("announcements", "student_notifications")
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.CREATE, annRef.path)
+            handleFirestoreError(e, OperationType.CREATE, "announcements/$annId")
             throw e
         }
     }
 
     suspend fun deleteAnnouncement(announcement: Announcement) {
-        requireUserId()
+        val uid = requireUserId()
         if (announcement.id.isBlank()) return
-        val docRef = db.collection("announcements").document(announcement.id)
         try {
-            docRef.delete().await()
+            client.postgrest.from("announcements").delete {
+                filter {
+                    eq("id", announcement.id)
+                    eq("teacher_id", uid)
+                }
+            }
+            notifyTableChanged("announcements")
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.DELETE, docRef.path)
+            handleFirestoreError(e, OperationType.DELETE, "announcements/${announcement.id}")
             throw e
         }
     }
 
     // ---------------------------------------------------------
-    // 7. Private Messaging (Strictly Student <-> Teacher)
+    // 7. Private Messaging (Realtime — Strictly Student <-> Teacher)
     // ---------------------------------------------------------
-    fun observeTeacherMessages(teacherId: String): Flow<List<PrivateMessage>> = flow {
-        db.collection("private_messages")
-            .whereEqualTo("teacherId", teacherId)
-            .snapshots()
-            .map { snapshot ->
-                snapshot.toObjects(PrivateMessage::class.java, ServerTimestampBehavior.ESTIMATE)
-                    .sortedBy { it.createdAt ?: Timestamp(0, 0) }
+    fun observeTeacherMessages(teacherId: String): Flow<List<PrivateMessage>> = observeRealtimeTable(
+        table = "private_messages",
+        channelKey = "msg_tch_$teacherId",
+        op = OperationType.LIST,
+        path = "private_messages"
+    ) {
+        client.postgrest.from("private_messages")
+            .select {
+                filter { eq("teacher_id", teacherId) }
             }
-            .logFirestoreErrors(OperationType.LIST, "private_messages", teacherId)
-            .collect { emit(it) }
+            .decodeList<PrivateMessage>()
+            .sortedBy { it.createdAt ?: SvtTimestamp(0L, 0) }
     }
 
-    fun observeStudentMessages(studentId: String): Flow<List<PrivateMessage>> = flow {
-        db.collection("private_messages")
-            .whereEqualTo("studentId", studentId)
-            .snapshots()
-            .map { snapshot ->
-                snapshot.toObjects(PrivateMessage::class.java, ServerTimestampBehavior.ESTIMATE)
-                    .sortedBy { it.createdAt ?: Timestamp(0, 0) }
+    fun observeStudentMessages(studentId: String): Flow<List<PrivateMessage>> = observeRealtimeTable(
+        table = "private_messages",
+        channelKey = "msg_stu_$studentId",
+        op = OperationType.LIST,
+        path = "private_messages"
+    ) {
+        client.postgrest.from("private_messages")
+            .select {
+                filter { eq("student_id", studentId) }
             }
-            .logFirestoreErrors(OperationType.LIST, "private_messages", studentId)
-            .collect { emit(it) }
+            .decodeList<PrivateMessage>()
+            .sortedBy { it.createdAt ?: SvtTimestamp(0L, 0) }
     }
 
     suspend fun sendPrivateMessage(
@@ -2203,57 +2146,59 @@ class SvtRepository(private val db: FirebaseFirestore) {
         notifTitleForStudent: String? = null
     ) {
         val uid = requireUserId()
-        val msgRef = db.collection("private_messages").document()
+        val msgId = "msg_${UUID.randomUUID().toString().replace("-", "").take(12)}"
         val cleanStudentName = studentName.trim().ifBlank { "Élève" }.take(100)
         val cleanContent = content.trim().take(2000)
-        val payload = mapOf(
-            "classId" to classId,
-            "teacherId" to teacherId,
-            "studentId" to studentId,
-            "studentName" to cleanStudentName,
-            "senderId" to uid,
-            "senderRole" to senderRole,
-            "content" to cleanContent,
-            "isRead" to false,
-            "createdAt" to FieldValue.serverTimestamp()
+        val now = SvtTimestamp.now()
+        val msg = PrivateMessage(
+            id = msgId,
+            classId = classId,
+            teacherId = teacherId,
+            studentId = studentId,
+            studentName = cleanStudentName,
+            senderId = uid,
+            senderRole = senderRole,
+            content = cleanContent,
+            isRead = false,
+            createdAt = now
         )
         try {
-            val batch = db.batch()
-            batch.set(msgRef, payload)
+            client.postgrest.from("private_messages").insert(msg)
             if (senderRole == "teacher" && !notifTitleForStudent.isNullOrBlank()) {
-                val notifRef = db.collection("student_notifications").document()
-                batch.set(
-                    notifRef,
-                    mapOf(
-                        "studentId" to studentId,
-                        "teacherId" to teacherId,
-                        "type" to "message",
-                        "title" to notifTitleForStudent.trim().take(200),
-                        "body" to cleanContent.take(1000).take(120),
-                        "isRead" to false,
-                        "createdAt" to FieldValue.serverTimestamp()
-                    )
+                val notif = StudentNotification(
+                    id = "notif_${UUID.randomUUID().toString().replace("-", "").take(12)}",
+                    studentId = studentId,
+                    teacherId = teacherId,
+                    type = "message",
+                    title = notifTitleForStudent.trim().take(200),
+                    body = cleanContent.take(120),
+                    isRead = false,
+                    createdAt = now
                 )
+                client.postgrest.from("student_notifications").insert(notif)
             }
-            batch.commit().await()
+            notifyTableChanged("private_messages", "student_notifications")
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.CREATE, msgRef.path)
+            handleFirestoreError(e, OperationType.CREATE, "private_messages/$msgId")
             throw e
         }
     }
 
     suspend fun markMessagesAsRead(messages: List<PrivateMessage>) {
         requireUserId()
-        val unread = messages.filter { !it.isRead && it.id.isNotBlank() }
-        if (unread.isEmpty()) return
+        val unreadIds = messages.filter { !it.isRead && it.id.isNotBlank() }.map { it.id }
+        if (unreadIds.isEmpty()) return
         try {
-            val ops: List<(WriteBatch) -> Unit> = unread.map { msg ->
-                val ref = db.collection("private_messages").document(msg.id)
-                return@map { batch: WriteBatch -> batch.update(ref, "isRead", true) }
+            client.postgrest.from("private_messages").update({
+                set("is_read", true)
+            }) {
+                filter {
+                    isIn("id", unreadIds)
+                }
             }
-            commitWriteOpsChunked(ops)
+            notifyTableChanged("private_messages")
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -2262,15 +2207,20 @@ class SvtRepository(private val db: FirebaseFirestore) {
     }
 
     suspend fun deletePrivateMessage(messageId: String) {
-        requireUserId()
+        val uid = requireUserId()
         if (messageId.isBlank()) return
-        val docRef = db.collection("private_messages").document(messageId)
         try {
-            docRef.delete().await()
+            client.postgrest.from("private_messages").delete {
+                filter {
+                    eq("id", messageId)
+                    eq("teacher_id", uid)
+                }
+            }
+            notifyTableChanged("private_messages")
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.DELETE, docRef.path)
+            handleFirestoreError(e, OperationType.DELETE, "private_messages/$messageId")
             throw e
         }
     }
@@ -2278,28 +2228,29 @@ class SvtRepository(private val db: FirebaseFirestore) {
     // ---------------------------------------------------------
     // 7b. Teacher Custom Glossary Notions
     // ---------------------------------------------------------
-    fun observeTeacherGlossaryEntries(teacherId: String): Flow<List<CustomGlossaryEntry>> = flow {
-        db.collection("glossary_entries")
-            .whereEqualTo("teacherId", teacherId)
-            .snapshots()
-            .map { snapshot ->
-                snapshot.toObjects(CustomGlossaryEntry::class.java, ServerTimestampBehavior.ESTIMATE)
-                    .sortedBy { it.term.lowercase(Locale.getDefault()) }
+    fun observeTeacherGlossaryEntries(teacherId: String): Flow<List<CustomGlossaryEntry>> = observeOnDemandTable(
+        table = "glossary_entries",
+        op = OperationType.LIST,
+        path = "glossary_entries"
+    ) {
+        client.postgrest.from("glossary_entries")
+            .select {
+                filter { eq("teacher_id", teacherId) }
             }
-            .logFirestoreErrors(OperationType.LIST, "glossary_entries", teacherId)
-            .collect { emit(it) }
+            .decodeList<CustomGlossaryEntry>()
+            .sortedBy { it.term.lowercase(Locale.getDefault()) }
     }
 
-    fun observeStudentGlossaryEntries(studentId: String): Flow<List<CustomGlossaryEntry>> = flow {
-        db.collection("glossary_entries")
-            .whereArrayContains("approvedStudentIds", studentId)
-            .snapshots()
-            .map { snapshot ->
-                snapshot.toObjects(CustomGlossaryEntry::class.java, ServerTimestampBehavior.ESTIMATE)
-                    .sortedBy { it.term.lowercase(Locale.getDefault()) }
-            }
-            .logFirestoreErrors(OperationType.LIST, "glossary_entries", studentId)
-            .collect { emit(it) }
+    fun observeStudentGlossaryEntries(studentId: String): Flow<List<CustomGlossaryEntry>> = observeOnDemandTable(
+        table = "glossary_entries",
+        op = OperationType.LIST,
+        path = "glossary_entries"
+    ) {
+        // RLS enforces student access (approvedStudentIds or enrolled with teacher)
+        client.postgrest.from("glossary_entries")
+            .select()
+            .decodeList<CustomGlossaryEntry>()
+            .sortedBy { it.term.lowercase(Locale.getDefault()) }
     }
 
     suspend fun createCustomGlossaryEntry(
@@ -2323,67 +2274,66 @@ class SvtRepository(private val db: FirebaseFirestore) {
         require(cleanTerm.length >= 2 && cleanDef.length >= 4) {
             "Term and definition are required"
         }
-        val docRef = db.collection("glossary_entries").document(entryId)
-        val payload = mapOf(
-            "teacherId" to uid,
-            "teacherName" to cleanTeacher,
-            "domain" to cleanDomain,
-            "term" to cleanTerm,
-            "definition" to cleanDef,
-            "keyHint" to cleanHint,
-            "keywords" to cleanKeywords,
-            "approvedStudentIds" to cleanStudents,
-            "createdAt" to FieldValue.serverTimestamp(),
-            "updatedAt" to FieldValue.serverTimestamp()
+        val now = SvtTimestamp.now()
+        val entry = CustomGlossaryEntry(
+            id = entryId,
+            teacherId = uid,
+            teacherName = cleanTeacher,
+            domain = cleanDomain,
+            term = cleanTerm,
+            definition = cleanDef,
+            keyHint = cleanHint,
+            keywords = cleanKeywords,
+            approvedStudentIds = cleanStudents,
+            createdAt = now,
+            updatedAt = now
         )
         try {
-            docRef.set(payload).await()
-            return CustomGlossaryEntry(
-                id = entryId,
-                teacherId = uid,
-                teacherName = cleanTeacher,
-                domain = cleanDomain,
-                term = cleanTerm,
-                definition = cleanDef,
-                keyHint = cleanHint,
-                keywords = cleanKeywords,
-                approvedStudentIds = cleanStudents
-            )
+            client.postgrest.from("glossary_entries").insert(entry)
+            notifyTableChanged("glossary_entries")
+            return entry
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.CREATE, docRef.path)
+            handleFirestoreError(e, OperationType.CREATE, "glossary_entries/$entryId")
             throw e
         }
     }
 
     suspend fun deleteCustomGlossaryEntry(entryId: String) {
-        requireUserId()
+        val uid = requireUserId()
         if (entryId.isBlank()) return
-        val docRef = db.collection("glossary_entries").document(entryId)
         try {
-            docRef.delete().await()
+            client.postgrest.from("glossary_entries").delete {
+                filter {
+                    eq("id", entryId)
+                    eq("teacher_id", uid)
+                }
+            }
+            notifyTableChanged("glossary_entries")
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.DELETE, docRef.path)
+            handleFirestoreError(e, OperationType.DELETE, "glossary_entries/$entryId")
             throw e
         }
     }
 
     // ---------------------------------------------------------
-    // 8. Student Notifications (including Badge Unlocks)
+    // 8. Student Notifications (Realtime — including Badge Unlocks)
     // ---------------------------------------------------------
-    fun observeStudentNotifications(studentId: String): Flow<List<StudentNotification>> = flow {
-        db.collection("student_notifications")
-            .whereEqualTo("studentId", studentId)
-            .snapshots()
-            .map { snapshot ->
-                snapshot.toObjects(StudentNotification::class.java, ServerTimestampBehavior.ESTIMATE)
-                    .sortedByDescending { it.createdAt ?: Timestamp(0, 0) }
+    fun observeStudentNotifications(studentId: String): Flow<List<StudentNotification>> = observeRealtimeTable(
+        table = "student_notifications",
+        channelKey = "notif_$studentId",
+        op = OperationType.LIST,
+        path = "student_notifications"
+    ) {
+        client.postgrest.from("student_notifications")
+            .select {
+                filter { eq("student_id", studentId) }
             }
-            .logFirestoreErrors(OperationType.LIST, "student_notifications", studentId)
-            .collect { emit(it) }
+            .decodeList<StudentNotification>()
+            .sortedByDescending { it.createdAt ?: SvtTimestamp(0L, 0) }
     }
 
     suspend fun createBadgeNotification(
@@ -2393,37 +2343,43 @@ class SvtRepository(private val db: FirebaseFirestore) {
         body: String
     ) {
         requireUserId()
-        val notifRef = db.collection("student_notifications").document()
+        val notifId = "notif_${UUID.randomUUID().toString().replace("-", "").take(12)}"
         val cleanTitle = title.trim().ifBlank { "BioTerre SVT" }.take(200)
         val cleanBody = body.trim().ifBlank { cleanTitle }.take(1000)
-        val payload = mapOf(
-            "studentId" to studentId,
-            "teacherId" to teacherId.trim().take(128),
-            "type" to "badge",
-            "title" to cleanTitle,
-            "body" to cleanBody,
-            "isRead" to false,
-            "createdAt" to FieldValue.serverTimestamp()
+        val notif = StudentNotification(
+            id = notifId,
+            studentId = studentId,
+            teacherId = teacherId.trim().take(128),
+            type = "badge",
+            title = cleanTitle,
+            body = cleanBody,
+            isRead = false,
+            createdAt = SvtTimestamp.now()
         )
         try {
-            notifRef.set(payload).await()
+            client.postgrest.from("student_notifications").insert(notif)
+            notifyTableChanged("student_notifications")
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.CREATE, notifRef.path)
+            handleFirestoreError(e, OperationType.CREATE, "student_notifications/$notifId")
         }
     }
 
     suspend fun markAllNotificationsRead(notifications: List<StudentNotification>) {
-        requireUserId()
-        val unread = notifications.filter { !it.isRead && it.id.isNotBlank() }
-        if (unread.isEmpty()) return
+        val uid = requireUserId()
+        val unreadIds = notifications.filter { !it.isRead && it.id.isNotBlank() }.map { it.id }
+        if (unreadIds.isEmpty()) return
         try {
-            val ops: List<(WriteBatch) -> Unit> = unread.map { notif ->
-                val ref = db.collection("student_notifications").document(notif.id)
-                return@map { batch: WriteBatch -> batch.update(ref, "isRead", true) }
+            client.postgrest.from("student_notifications").update({
+                set("is_read", true)
+            }) {
+                filter {
+                    eq("student_id", uid)
+                    isIn("id", unreadIds)
+                }
             }
-            commitWriteOpsChunked(ops)
+            notifyTableChanged("student_notifications")
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -2434,34 +2390,35 @@ class SvtRepository(private val db: FirebaseFirestore) {
     // ---------------------------------------------------------
     // 9. Class Rosters (Excel Import & Provisional Passwords)
     // ---------------------------------------------------------
-    fun observeTeacherRoster(teacherId: String): Flow<List<RosterStudent>> = flow {
-        db.collection("class_rosters")
-            .whereEqualTo("teacherId", teacherId)
-            .snapshots()
-            .map { snapshot ->
-                snapshot.toObjects(RosterStudent::class.java, ServerTimestampBehavior.ESTIMATE)
-                    .sortedBy { it.fullName.lowercase(Locale.getDefault()) }
+    fun observeTeacherRoster(teacherId: String): Flow<List<RosterStudent>> = observeOnDemandTable(
+        table = "class_rosters",
+        op = OperationType.LIST,
+        path = "class_rosters"
+    ) {
+        client.postgrest.from("class_rosters")
+            .select {
+                filter { eq("teacher_id", teacherId) }
             }
-            .logFirestoreErrors(OperationType.LIST, "class_rosters", teacherId)
-            .collect { emit(it) }
+            .decodeList<RosterStudent>()
+            .sortedBy { it.fullName.lowercase(Locale.getDefault()) }
     }
 
-    fun observeStudentRoster(studentUid: String): Flow<RosterStudent?> = flow {
-        db.collection("class_rosters")
-            .whereEqualTo("studentUid", studentUid)
-            .snapshots()
-            .map { snapshot ->
-                snapshot.toObjects(RosterStudent::class.java, ServerTimestampBehavior.ESTIMATE)
-                    .firstOrNull()
+    fun observeStudentRoster(studentUid: String): Flow<RosterStudent?> = observeOnDemandTable(
+        table = "class_rosters",
+        op = OperationType.LIST,
+        path = "class_rosters"
+    ) {
+        client.postgrest.from("class_rosters")
+            .select {
+                filter { eq("student_uid", studentUid) }
             }
-            .logFirestoreErrors(OperationType.LIST, "class_rosters", studentUid)
-            .collect { emit(it) }
+            .decodeList<RosterStudent>()
+            .firstOrNull()
     }
 
     suspend fun saveRosterStudent(roster: RosterStudent): RosterStudent {
         val uid = requireUserId()
         val safeDocId = sanitizeId(roster.id.ifBlank { "${roster.classId}_${roster.massarNumber}" }, 120)
-        val docRef = db.collection("class_rosters").document(safeDocId)
         val cleanClassName = clampMinMax(roster.className, "Classe SVT", 2, 100)
         val cleanTeacherName = roster.teacherName.trim().ifBlank { "Professeur" }.take(100)
         val cleanQrToken = clampMinMax(roster.qrToken, "SVT000", 6, 64)
@@ -2470,77 +2427,72 @@ class SvtRepository(private val db: FirebaseFirestore) {
         val cleanProvPass = clampMinMax(roster.provisionalPassword, "Svt123", 6, 64)
         val cleanStudentUid = roster.studentUid.trim().take(128)
         val cleanQrPayload = clampMinMax(roster.qrPayload, cleanQrToken, 6, 160)
+        val now = SvtTimestamp.now()
+        val payload = RosterStudent(
+            id = safeDocId,
+            classId = roster.classId,
+            className = cleanClassName,
+            teacherId = uid,
+            teacherName = cleanTeacherName,
+            qrToken = cleanQrToken,
+            fullName = cleanFullName,
+            massarNumber = cleanMassar,
+            provisionalPassword = cleanProvPass,
+            studentUid = cleanStudentUid,
+            qrPayload = cleanQrPayload,
+            createdAt = roster.createdAt ?: now,
+            updatedAt = now
+        )
         try {
-            val existing = runCatching { docRef.get().await() }.getOrNull()
-            if (existing != null && existing.exists()) {
-                val updates = mapOf(
-                    "className" to cleanClassName,
-                    "teacherName" to cleanTeacherName,
-                    "qrToken" to cleanQrToken,
-                    "fullName" to cleanFullName,
-                    "massarNumber" to cleanMassar,
-                    "provisionalPassword" to cleanProvPass,
-                    "studentUid" to cleanStudentUid,
-                    "qrPayload" to cleanQrPayload,
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-                docRef.update(updates).await()
-            } else {
-                val payload = mapOf(
-                    "classId" to roster.classId,
-                    "className" to cleanClassName,
-                    "teacherId" to uid,
-                    "teacherName" to cleanTeacherName,
-                    "qrToken" to cleanQrToken,
-                    "fullName" to cleanFullName,
-                    "massarNumber" to cleanMassar,
-                    "provisionalPassword" to cleanProvPass,
-                    "studentUid" to cleanStudentUid,
-                    "qrPayload" to cleanQrPayload,
-                    "createdAt" to FieldValue.serverTimestamp(),
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-                docRef.set(payload).await()
-            }
-            return roster.copy(id = safeDocId, teacherId = uid)
+            client.postgrest.from("class_rosters").upsert(payload)
+            notifyTableChanged("class_rosters")
+            return payload
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.WRITE, docRef.path)
+            handleFirestoreError(e, OperationType.WRITE, "class_rosters/$safeDocId")
             throw e
         }
     }
 
     suspend fun deleteRosterStudent(rosterId: String) {
-        requireUserId()
+        val uid = requireUserId()
         if (rosterId.isBlank()) return
-        val docRef = db.collection("class_rosters").document(rosterId)
         try {
-            docRef.delete().await()
+            client.postgrest.from("class_rosters").delete {
+                filter {
+                    eq("id", rosterId)
+                    eq("teacher_id", uid)
+                }
+            }
+            notifyTableChanged("class_rosters")
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.DELETE, docRef.path)
+            handleFirestoreError(e, OperationType.DELETE, "class_rosters/$rosterId")
             throw e
         }
     }
 
     suspend fun updateRosterProvisionalPassword(rosterId: String, newPassword: String) {
-        requireUserId()
+        val uid = requireUserId()
         require(rosterId.isNotBlank()) { "Roster ID cannot be blank" }
         require(newPassword.length >= 6) { "Password must be at least 6 characters" }
-        val docRef = db.collection("class_rosters").document(rosterId)
         try {
-            docRef.update(
-                mapOf(
-                    "provisionalPassword" to newPassword,
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            ).await()
+            client.postgrest.from("class_rosters").update({
+                set("provisional_password", newPassword)
+                set("updated_at", SvtTimestamp.nowIsoString())
+            }) {
+                filter {
+                    eq("id", rosterId)
+                    eq("teacher_id", uid)
+                }
+            }
+            notifyTableChanged("class_rosters")
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.UPDATE, docRef.path)
+            handleFirestoreError(e, OperationType.UPDATE, "class_rosters/$rosterId")
             throw e
         }
     }
@@ -2548,28 +2500,30 @@ class SvtRepository(private val db: FirebaseFirestore) {
     // ---------------------------------------------------------
     // 10. Teacher-Published App Updates (HTTPS distribution URL)
     // ---------------------------------------------------------
-    fun observeTeacherAppUpdates(teacherId: String): Flow<List<AppUpdateRelease>> = flow {
-        db.collection("app_updates")
-            .whereEqualTo("teacherId", teacherId)
-            .snapshots()
-            .map { snapshot ->
-                snapshot.toObjects(AppUpdateRelease::class.java, ServerTimestampBehavior.ESTIMATE)
-                    .sortedByDescending { it.versionCode }
+    fun observeTeacherAppUpdates(teacherId: String): Flow<List<AppUpdateRelease>> = observeOnDemandTable(
+        table = "app_updates",
+        op = OperationType.LIST,
+        path = "app_updates"
+    ) {
+        client.postgrest.from("app_updates")
+            .select {
+                filter { eq("teacher_id", teacherId) }
             }
-            .logFirestoreErrors(OperationType.LIST, "app_updates", teacherId)
-            .collect { emit(it) }
+            .decodeList<AppUpdateRelease>()
+            .sortedByDescending { it.versionCode }
     }
 
-    fun observeClassAppUpdates(classId: String): Flow<List<AppUpdateRelease>> = flow {
-        db.collection("app_updates")
-            .whereEqualTo("classId", classId)
-            .snapshots()
-            .map { snapshot ->
-                snapshot.toObjects(AppUpdateRelease::class.java, ServerTimestampBehavior.ESTIMATE)
-                    .sortedByDescending { it.versionCode }
+    fun observeClassAppUpdates(classId: String): Flow<List<AppUpdateRelease>> = observeOnDemandTable(
+        table = "app_updates",
+        op = OperationType.LIST,
+        path = "app_updates"
+    ) {
+        client.postgrest.from("app_updates")
+            .select {
+                filter { eq("class_id", classId) }
             }
-            .logFirestoreErrors(OperationType.LIST, "app_updates", classId)
-            .collect { emit(it) }
+            .decodeList<AppUpdateRelease>()
+            .sortedByDescending { it.versionCode }
     }
 
     suspend fun publishAppUpdate(
@@ -2584,66 +2538,66 @@ class SvtRepository(private val db: FirebaseFirestore) {
         notifBody: String = ""
     ): String {
         val uid = requireUserId()
-        val updateRef = db.collection("app_updates").document()
+        val updateId = "upd_${UUID.randomUUID().toString().replace("-", "").take(10)}"
         val normalizedUrl = AppUpdateUrlHelper.normalizeDownloadUrl(downloadUrl).take(1000)
-        val payload = mapOf(
-            "classId" to classId,
-            "teacherId" to uid,
-            "teacherName" to teacherName.trim().ifBlank { "Professeur" }.take(100),
-            "versionCode" to versionCode.coerceIn(1, 1_000_000),
-            "versionName" to versionName.trim().ifBlank { "1.0" }.take(40),
-            "releaseNotes" to releaseNotes.trim().take(2000),
-            "downloadUrl" to normalizedUrl,
-            "createdAt" to FieldValue.serverTimestamp(),
-            "updatedAt" to FieldValue.serverTimestamp()
+        val now = SvtTimestamp.now()
+        val release = AppUpdateRelease(
+            id = updateId,
+            classId = classId,
+            teacherId = uid,
+            teacherName = teacherName.trim().ifBlank { "Professeur" }.take(100),
+            versionCode = versionCode.coerceIn(1, 1_000_000),
+            versionName = versionName.trim().ifBlank { "1.0" }.take(40),
+            releaseNotes = releaseNotes.trim().take(2000),
+            downloadUrl = normalizedUrl,
+            createdAt = now,
+            updatedAt = now
         )
         try {
+            client.postgrest.from("app_updates").insert(release)
             val cleanNotifTitle = notifTitle.trim().take(200)
             val cleanNotifBody = notifBody.trim().take(1000)
             val targets = approvedStudentIds.distinct()
             if (targets.isNotEmpty() && cleanNotifTitle.isNotEmpty() && cleanNotifBody.isNotEmpty()) {
-                val ops = mutableListOf<(WriteBatch) -> Unit>()
-                ops += { batch -> batch.set(updateRef, payload) }
-                for (studentId in targets) {
-                    val notifRef = db.collection("student_notifications").document()
-                    ops += { batch ->
-                        batch.set(
-                            notifRef,
-                            mapOf(
-                                "studentId" to studentId,
-                                "teacherId" to uid,
-                                "type" to "announcement",
-                                "title" to cleanNotifTitle,
-                                "body" to cleanNotifBody,
-                                "isRead" to false,
-                                "createdAt" to FieldValue.serverTimestamp()
-                            )
-                        )
-                    }
+                val notifs = targets.map { studentId ->
+                    StudentNotification(
+                        id = "notif_${UUID.randomUUID().toString().replace("-", "").take(12)}",
+                        studentId = studentId,
+                        teacherId = uid,
+                        type = "announcement",
+                        title = cleanNotifTitle,
+                        body = cleanNotifBody,
+                        isRead = false,
+                        createdAt = now
+                    )
                 }
-                commitWriteOpsChunked(ops)
-            } else {
-                updateRef.set(payload).await()
+                client.postgrest.from("student_notifications").insert(notifs)
             }
-            return updateRef.id
+            notifyTableChanged("app_updates", "student_notifications")
+            return updateId
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.CREATE, updateRef.path)
+            handleFirestoreError(e, OperationType.CREATE, "app_updates/$updateId")
             throw e
         }
     }
 
     suspend fun deleteAppUpdate(updateId: String) {
-        requireUserId()
+        val uid = requireUserId()
         if (updateId.isBlank()) return
-        val docRef = db.collection("app_updates").document(updateId)
         try {
-            docRef.delete().await()
+            client.postgrest.from("app_updates").delete {
+                filter {
+                    eq("id", updateId)
+                    eq("teacher_id", uid)
+                }
+            }
+            notifyTableChanged("app_updates")
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.DELETE, docRef.path)
+            handleFirestoreError(e, OperationType.DELETE, "app_updates/$updateId")
             throw e
         }
     }
@@ -2666,12 +2620,14 @@ class SvtRepository(private val db: FirebaseFirestore) {
     )
 
     companion object {
+        const val COURSE_RESOURCES_BUCKET = "course-resources"
         const val MAX_CHUNKED_UPLOAD_BYTES: Long = 20L * 1024L * 1024L
-        private const val FIRESTORE_BATCH_SAFE_LIMIT = 400
         private val VALID_RESOURCE_URL_REGEX =
             Regex("^(https://.+|firestore://resource_chunks/[a-zA-Z0-9_-]+.*)")
         private val INVALID_ID_CHARS_REGEX = Regex("[^a-zA-Z0-9_-]")
         private val VALID_CLASS_CODE_ID_REGEX = Regex("^[a-zA-Z0-9_-]{1,128}$")
+
+        private val tableInvalidations = MutableSharedFlow<Set<String>>(extraBufferCapacity = 64)
 
         internal fun sanitizeId(raw: String, maxLen: Int = 128): String {
             return raw.trim().replace(INVALID_ID_CHARS_REGEX, "_").take(maxLen)
@@ -2695,19 +2651,6 @@ class SvtRepository(private val db: FirebaseFirestore) {
         internal fun isValidResourceUrlForRules(url: String): Boolean {
             val clean = url.trim()
             return clean.length in 1..1000 && VALID_RESOURCE_URL_REGEX.matches(clean)
-        }
-
-        private fun isDocSafeForResourceUpdate(
-            doc: com.google.firebase.firestore.DocumentSnapshot
-        ): Boolean {
-            val fileUrl = doc.getString("fileUrl").orEmpty()
-            val title = doc.getString("title").orEmpty()
-            val type = doc.getString("type").orEmpty()
-            val duration = doc.getLong("durationSeconds") ?: -1L
-            return isValidResourceUrlForRules(fileUrl) &&
-                title.length in 2..200 &&
-                type in setOf("pdf", "word", "image", "video") &&
-                duration in 0L..86400L
         }
 
         fun shouldSkipVideoTrackingSync(

@@ -296,8 +296,8 @@
     <string name="teacher_mark_downloadable">Autoriser le téléchargement hors ligne</string>
     <string name="teacher_downloadable_on">Téléchargeable</string>
     <string name="teacher_downloadable_off">En ligne uniquement</string>
-    <string name="firebase_missing_config_title">Configuration Firebase manquante</string>
-    <string name="firebase_missing_config_body">Cette compilation APK ne contient pas le fichier google-services.json. Téléchargez l\'APK directement depuis Google AI Studio ou ajoutez le secret GOOGLE_SERVICES_JSON dans GitHub Actions.</string>
+    <string name="firebase_missing_config_title">Configuration Supabase manquante</string>
+    <string name="firebase_missing_config_body">Cette compilation ne contient pas encore SUPABASE_URL ni SUPABASE_ANON_KEY. Ajoutez ces deux clés dans le panneau Secrets de Google AI Studio puis recompilez.</string>
 
     <!-- Ressources partagées, repli IA QCM & Mises à jour -->
     <string name="quiz_ai_error_appcheck">La génération IA requiert un jeton App Check valide sur cet APK (non disponible sur une compilation hors ligne). Vous pouvez créer le QCM manuellement ci-dessous.</string>
@@ -893,16 +893,16 @@
     <string name="svt_tool_neuro_state_no_ca">Blocage synaptique/troponine : manque de Ca²⁺</string>
     <string name="svt_tool_neuro_state_no_atp">Fatigue musculaire : manque d\'ATP pour le pivotement de la myosine</string>
 
-    <string name="quota_exceeded_error">Limite quotidienne du serveur Firebase atteinte pour le moment. Réessayez plus tard ou passez au forfait supérieur.</string>
+    <string name="quota_exceeded_error">Limite temporaire du serveur atteinte pour le moment. Réessayez dans quelques instants.</string>
     <string name="quota_exceeded_ai_error">Limite quotidienne de requêtes IA atteinte. Utilisez le glossaire hors ligne ou réessayez plus tard.</string>
     <string name="permission_denied_error">Accès refusé par le serveur (permissions insuffisantes). Vérifiez votre statut de compte ou reconnectez-vous.</string>
     <string name="profile_load_error_title">Impossible de charger votre profil</string>
-    <string name="profile_load_error_body">La récupération de votre profil depuis Firebase a échoué. Vérifiez votre connexion ou vos permissions puis réessayez.</string>
+    <string name="profile_load_error_body">La récupération de votre profil depuis Supabase a échoué. Vérifiez votre connexion ou vos permissions puis réessayez.</string>
     <string name="profile_load_retry_btn">Réessayer</string>
     <string name="retry_action">Réessayer</string>
-    <string name="firestore_sync_warning_banner">Synchronisation Firebase interrompue</string>
-    <string name="auth_error_app_check">Vérification de sécurité App Check refusée par Firebase. Vérifiez votre connexion Internet et Google Play Services, puis réessayez. Si le problème persiste, vérifiez dans la console Firebase (App Check → Authentification) ou le quota reCAPTCHA du projet.</string>
-    <string name="auth_error_quota_exceeded">Trop de tentatives ou quota d\'authentification temporairement atteint sur le serveur Firebase. Patientez quelques minutes puis réessayez.</string>
+    <string name="firestore_sync_warning_banner">Synchronisation Supabase interrompue</string>
+    <string name="auth_error_app_check">Vérification de sécurité App Check refusée. Vérifiez votre connexion Internet et Google Play Services, puis réessayez.</string>
+    <string name="auth_error_quota_exceeded">Trop de tentatives ou limite temporaire atteinte sur le serveur Supabase. Patientez quelques minutes puis réessayez.</string>
     <string name="auth_mfa_dialog_title">Vérification en deux étapes (2FA)</string>
     <string name="auth_mfa_sms_desc">Saisissez le code de vérification envoyé par SMS au numéro %1$s.</string>
     <string name="auth_mfa_totp_desc">Saisissez le code à 6 chiffres affiché dans votre application d\'authentification (%1$s).</string>
@@ -918,5 +918,6 @@
     <string name="auth_mfa_sms_disabled">L\'envoi du SMS 2FA est bloqué ou désactivé sur Firebase Console (projet gen-lang-client-0300039938 → Authentication → Sign-in method → Téléphone / SMS region policy). Vous pouvez aussi supprimer le facteur téléphone sur ce compte dans Authentication → Users.</string>
     <string name="auth_mfa_invalid_code">Code de vérification incorrect. Vérifiez les 6 chiffres et réessayez.</string>
     <string name="auth_mfa_session_expired">Le code ou la session 2FA a expiré. Renvoyez un nouveau code ou reconnectez-vous.</string>
-    <string name="profile_permission_denied_diagnostic">Accès refusé par Cloud Firestore. Ce profil est pourtant autorisé par les règles : vérifiez dans Firebase Console (projet gen-lang-client-0300039938 → App Check → Cloud Firestore) si l\'application forcée d\'App Check ou reCAPTCHA bloque cet appareil, puis réessayez.</string>
+    <string name="profile_permission_denied_diagnostic">Accès refusé par Supabase (RLS) lors de la lecture du profil. Vérifiez que le script supabase_schema.sql a bien été exécuté et reconnectez-vous.</string>
+    <string name="auth_email_not_confirmed">Adresse e-mail non confirmée. Vérifiez votre boîte mail ou désactivez « Confirm email » dans Supabase Authentication pour les comptes élèves Massar.</string>
 </resources>
