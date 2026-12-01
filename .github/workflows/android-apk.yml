@@ -37,9 +37,8 @@ jobs:
         env:
           GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
           DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
-          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
-          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
-          SUPABASE_PUBLISHABLE_KEY: ${{ secrets.SUPABASE_PUBLISHABLE_KEY }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL || vars.SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY || vars.SUPABASE_ANON_KEY || secrets.SUPABASE_PUBLISHABLE_KEY || vars.SUPABASE_PUBLISHABLE_KEY }}
         run: |
           if [ ! -f app/google-services.json ] && [ -f app/GOOGLE_SERVICES_JSON ]; then
             cp app/GOOGLE_SERVICES_JSON app/google-services.json
@@ -92,13 +91,16 @@ jobs:
             echo "::warning::Keystore SHA-1 ($APK_SHA1) differs from app/google-services.json."
           fi
 
-          EFFECTIVE_ANON_KEY="${SUPABASE_ANON_KEY:-$SUPABASE_PUBLISHABLE_KEY}"
-          if [ -n "$SUPABASE_URL" ] && [ -n "$EFFECTIVE_ANON_KEY" ]; then
-            printf 'SUPABASE_URL=%s\nSUPABASE_ANON_KEY=%s\n' "$SUPABASE_URL" "$EFFECTIVE_ANON_KEY" > .env
+          CLEAN_URL=$(printf '%s' "$SUPABASE_URL" | tr -d '\r\n ')
+          CLEAN_KEY=$(printf '%s' "$SUPABASE_ANON_KEY" | tr -d '\r\n ')
+          if [ -n "$CLEAN_URL" ] && [ -n "$CLEAN_KEY" ]; then
+            printf 'SUPABASE_URL=%s\nSUPABASE_ANON_KEY=%s\n' "$CLEAN_URL" "$CLEAN_KEY" > .env
           elif [ ! -f .env ]; then
             {
               echo "### ❌ Secrets SUPABASE_URL ou SUPABASE_ANON_KEY manquants sur GitHub"
-              echo "Ajoutez \`SUPABASE_URL\` et \`SUPABASE_ANON_KEY\` dans **GitHub → Settings → Secrets and variables → Actions**."
+              echo "Ajoutez \`SUPABASE_URL\` et \`SUPABASE_ANON_KEY\` dans **GitHub → Settings → Secrets and variables → Actions → Repository secrets**."
+              echo ""
+              echo "⚠️ Les Secrets ajoutés dans Google AI Studio ne sont pas copiés automatiquement vers GitHub."
             } >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
