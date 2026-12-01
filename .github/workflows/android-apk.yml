@@ -37,6 +37,9 @@ jobs:
         env:
           GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
           DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+          SUPABASE_PUBLISHABLE_KEY: ${{ secrets.SUPABASE_PUBLISHABLE_KEY }}
         run: |
           if [ ! -f app/google-services.json ] && [ -f app/GOOGLE_SERVICES_JSON ]; then
             cp app/GOOGLE_SERVICES_JSON app/google-services.json
@@ -58,7 +61,7 @@ jobs:
           if [ ! -f app/google-services.json ]; then
             {
               echo "### ❌ Fichier app/google-services.json manquant sur GitHub"
-              echo "L'APK ne peut pas démarrer Firebase sans \`app/google-services.json\`."
+              echo "L'APK ne peut pas démarrer Firebase AI Logic sans \`app/google-services.json\`."
               echo ""
               echo "**Solutions :**"
               echo "1. Téléchargez l'APK directement depuis **Google AI Studio** (menu Paramètres → Générer APK)."
@@ -86,11 +89,18 @@ jobs:
           APK_SHA1=$(keytool -list -v -keystore debug.keystore -storepass android -alias androiddebugkey | grep -E "^\s*SHA1:" | sed -E 's/.*SHA1:\s*//' | tr -d ':' | tr '[:upper:]' '[:lower:]')
           echo "Debug keystore SHA1: $APK_SHA1"
           if [ -n "$APK_SHA1" ] && ! grep -qi "$APK_SHA1" app/google-services.json; then
-            echo "::warning::Keystore SHA-1 ($APK_SHA1) differs from app/google-services.json (non-blocking: Massar & Email/Password Auth do not require SHA-1 matching)."
+            echo "::warning::Keystore SHA-1 ($APK_SHA1) differs from app/google-services.json."
           fi
 
-          if [ ! -f .env ] && [ ! -f .env.example ]; then
-            touch .env
+          EFFECTIVE_ANON_KEY="${SUPABASE_ANON_KEY:-$SUPABASE_PUBLISHABLE_KEY}"
+          if [ -n "$SUPABASE_URL" ] && [ -n "$EFFECTIVE_ANON_KEY" ]; then
+            printf 'SUPABASE_URL=%s\nSUPABASE_ANON_KEY=%s\n' "$SUPABASE_URL" "$EFFECTIVE_ANON_KEY" > .env
+          elif [ ! -f .env ]; then
+            {
+              echo "### ❌ Secrets SUPABASE_URL ou SUPABASE_ANON_KEY manquants sur GitHub"
+              echo "Ajoutez \`SUPABASE_URL\` et \`SUPABASE_ANON_KEY\` dans **GitHub → Settings → Secrets and variables → Actions**."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
           fi
 
       - name: Set up Gradle
