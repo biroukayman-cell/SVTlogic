@@ -40,6 +40,7 @@ jobs:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL || vars.SUPABASE_URL }}
           SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY || vars.SUPABASE_ANON_KEY || secrets.SUPABASE_PUBLISHABLE_KEY || vars.SUPABASE_PUBLISHABLE_KEY }}
         run: |
+          set +e
           if [ ! -f app/google-services.json ] && [ -f app/GOOGLE_SERVICES_JSON ]; then
             cp app/GOOGLE_SERVICES_JSON app/google-services.json
           fi
@@ -53,13 +54,13 @@ jobs:
             if printf '%s' "$GOOGLE_SERVICES_JSON" | grep -q '"project_info"'; then
               printf '%s\n' "$GOOGLE_SERVICES_JSON" > app/google-services.json
             else
-              printf '%s' "$GOOGLE_SERVICES_JSON" | tr -d '\r\n ' | base64 -d > app/google-services.json
+              printf '%s' "$GOOGLE_SERVICES_JSON" | tr -d '\r\n ' | base64 -d > app/google-services.json 2>/dev/null || true
             fi
           fi
 
-          if [ ! -f app/google-services.json ]; then
+          if [ ! -s app/google-services.json ]; then
             {
-              echo "### ❌ Fichier app/google-services.json manquant sur GitHub"
+              echo "### ❌ Fichier app/google-services.json manquant ou invalide sur GitHub"
               echo "L'APK ne peut pas démarrer Firebase AI Logic sans \`app/google-services.json\`."
               echo ""
               echo "**Solutions :**"
@@ -70,23 +71,25 @@ jobs:
           fi
 
           if [ -n "$DEBUG_KEYSTORE_BASE64" ]; then
-            printf '%s' "$DEBUG_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > debug.keystore
-          elif [ ! -s debug.keystore ] && [ -f debug.keystore.base64 ]; then
-            tr -d '\r\n ' < debug.keystore.base64 | base64 -d > debug.keystore
-          elif [ ! -s debug.keystore ] && [ -f DEBUG_KEYSTORE_BASE64 ]; then
-            tr -d '\r\n ' < DEBUG_KEYSTORE_BASE64 | base64 -d > debug.keystore
+            printf '%s' "$DEBUG_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > debug.keystore 2>/dev/null || rm -f debug.keystore
+          fi
+          if [ ! -s debug.keystore ] && [ -f debug.keystore.base64 ]; then
+            tr -d '\r\n ' < debug.keystore.base64 | base64 -d > debug.keystore 2>/dev/null || rm -f debug.keystore
+          fi
+          if [ ! -s debug.keystore ] && [ -f DEBUG_KEYSTORE_BASE64 ]; then
+            tr -d '\r\n ' < DEBUG_KEYSTORE_BASE64 | base64 -d > debug.keystore 2>/dev/null || rm -f debug.keystore
           fi
 
           if [ ! -s debug.keystore ]; then
             {
-              echo "### ❌ Clé de signature debug.keystore manquante sur GitHub"
-              echo "Ajoutez \`debug.keystore.base64\` dans le dépôt ou le secret \`DEBUG_KEYSTORE_BASE64\` dans **GitHub → Settings → Secrets and variables → Actions**."
+              echo "### ❌ Clé de signature debug.keystore manquante ou invalide sur GitHub"
+              echo "Ajoutez \`debug.keystore.base64\` dans le dépôt ou vérifiez le secret \`DEBUG_KEYSTORE_BASE64\` dans **GitHub → Settings → Secrets and variables → Actions**."
             } >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
 
-          APK_SHA1=$(keytool -list -v -keystore debug.keystore -storepass android -alias androiddebugkey | grep -E "^\s*SHA1:" | sed -E 's/.*SHA1:\s*//' | tr -d ':' | tr '[:upper:]' '[:lower:]')
-          echo "Debug keystore SHA1: $APK_SHA1"
+          APK_SHA1=$(keytool -list -v -keystore debug.keystore -storepass android -alias androiddebugkey 2>/dev/null | grep -E "^\s*SHA1:" | sed -E 's/.*SHA1:\s*//' | tr -d ':' | tr '[:upper:]' '[:lower:]')
+          echo "Debug keystore SHA1: ${APK_SHA1:-unavailable}"
           if [ -n "$APK_SHA1" ] && ! grep -qi "$APK_SHA1" app/google-services.json; then
             echo "::warning::Keystore SHA-1 ($APK_SHA1) differs from app/google-services.json."
           fi
