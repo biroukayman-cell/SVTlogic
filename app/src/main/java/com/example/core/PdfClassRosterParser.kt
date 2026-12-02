@@ -45,6 +45,11 @@ enum class PdfClassParseErrorReason {
     READ_FAILED
 }
 
+data class CachedPdfFileInput(
+    val fileName: String,
+    val bytes: ByteArray
+)
+
 object PdfClassRosterParser {
 
     private const val MAX_PDF_BYTES = 20 * 1024 * 1024
@@ -62,13 +67,9 @@ object PdfClassRosterParser {
     private val STRICT_MASSAR_REGEX = Regex("\\b([A-Za-z]\\d{7,12})\\b")
     private val GENERAL_MASSAR_REGEX = Regex("\\b([A-Za-z][A-Za-z0-9_-]{6,15})\\b")
 
-    fun parseUris(context: Context, uris: List<Uri>): PdfClassParseResult {
-        if (uris.isEmpty()) return PdfClassParseResult.Error(PdfClassParseErrorReason.EMPTY_OR_NO_STUDENTS)
-
-        val drafts = mutableListOf<ParsedPdfClassDraft>()
-        var hadNonPdf = false
+    fun readPdfInputsFromUris(context: Context, uris: List<Uri>): Pair<List<CachedPdfFileInput>, Boolean> {
+        val cached = mutableListOf<CachedPdfFileInput>()
         var hadReadError = false
-
         for (uri in uris) {
             val fileName = resolveDisplayName(context, uri)
             val bytes = try {
@@ -78,21 +79,51 @@ object PdfClassRosterParser {
             } catch (_: Exception) {
                 null
             }
-
-            if (bytes == null) {
+            if (bytes == null || bytes.isEmpty()) {
                 hadReadError = true
-                continue
+            } else {
+                cached.add(CachedPdfFileInput(fileName = fileName, bytes = bytes))
             }
+        }
+        return cached to hadReadError
+    }
+
+    fun parseUris(context: Context, uris: List<Uri>): PdfClassParseResult {
+        if (uris.isEmpty()) return PdfClassParseResult.Error(PdfClassParseErrorReason.EMPTY_OR_NO_STUDENTS)
+        val (cached, hadReadError) = readPdfInputsFromUris(context, uris)
+        return parseCachedInputs(context, cached, hadReadError)
+    }
+
+    fun parseCachedInputs(
+        context: Context,
+        cachedFiles: List<CachedPdfFileInput>,
+        hadPriorReadError: Boolean = false
+    ): PdfClassParseResult {
+        if (cachedFiles.isEmpty()) {
+            return if (hadPriorReadError) {
+                PdfClassParseResult.Error(PdfClassParseErrorReason.READ_FAILED)
+            } else {
+                PdfClassParseResult.Error(PdfClassParseErrorReason.EMPTY_OR_NO_STUDENTS)
+            }
+        }
+
+        val drafts = mutableListOf<ParsedPdfClassDraft>()
+        var hadNonPdf = false
+        var hadReadError = hadPriorReadError
+
+        for (item in cachedFiles) {
+            val bytes = item.bytes
             if (!looksLikePdf(bytes)) {
                 hadNonPdf = true
                 continue
             }
 
             val qrResults = extractQrResultsWithPdfRenderer(context, bytes)
-            when (val parsed = parseBytes(bytes, fileName, qrResults)) {
+            when (val parsed = parseBytes(bytes, item.fileName, qrResults)) {
                 is PdfClassParseResult.Success -> drafts.addAll(parsed.drafts)
                 is PdfClassParseResult.Error -> {
                     if (parsed.reason == PdfClassParseErrorReason.NOT_A_PDF) hadNonPdf = true
+                    else if (parsed.reason == PdfClassParseErrorReason.READ_FAILED) hadReadError = true
                 }
             }
         }
@@ -129,8 +160,8 @@ object PdfClassRosterParser {
 
         return try {
             val streams = extractPdfStreams(bytes)
-            val toUnicodeMap = parseToUnicodeCmaps(streams)
-            val textLines = extractLinesFromStreams(streams, toUnicodeMap)
+            val cmapContext = buildToUnicodeCmapContext(bytes, streams)
+            val textLines = extractLinesFromStreams(streams, cmapContext)
 
             val metadata = extractClassMetadata(
                 lines = textLines,
@@ -238,22 +269,24 @@ object PdfClassRosterParser {
                                 // Also scan the 2x3 BioTerre credential card regions (plus right-half QR crops)
                                 val cardCols = 2
                                 val cardRows = 3
+                                val headerOffsetPx = (pageBitmap.height * 0.055f).toInt()
+                                val cardsAreaHeight = (pageBitmap.height - headerOffsetPx).coerceAtLeast(1)
                                 val cellW = pageBitmap.width / cardCols
-                                val cellH = pageBitmap.height / cardRows
+                                val cellH = cardsAreaHeight / cardRows
                                 val padW = (cellW * 0.08f).toInt()
-                                val padH = (cellH * 0.06f).toInt()
+                                val padH = (cellH * 0.08f).toInt()
 
                                 for (r in 0 until cardRows) {
                                     for (c in 0 until cardCols) {
                                         val left = (c * cellW - padW).coerceAtLeast(0)
-                                        val top = (r * cellH - padH).coerceAtLeast(0)
+                                        val top = (headerOffsetPx + r * cellH - padH).coerceAtLeast(0)
                                         val right = ((c + 1) * cellW + padW).coerceAtMost(pageBitmap.width)
-                                        val bottom = ((r + 1) * cellH + padH).coerceAtMost(pageBitmap.height)
+                                        val bottom = (headerOffsetPx + (r + 1) * cellH + padH).coerceAtMost(pageBitmap.height)
                                         val cropW = (right - left).coerceAtLeast(1)
                                         val cropH = (bottom - top).coerceAtLeast(1)
 
                                         // Right half of card (where QR sits on StudentCredentialsPdfExporter slips)
-                                        val qrHalfLeft = left + (cropW * 0.42f).toInt()
+                                        val qrHalfLeft = left + (cropW * 0.40f).toInt()
                                         val qrHalfW = (right - qrHalfLeft).coerceAtLeast(1)
                                         if (qrHalfW >= 80 && cropH >= 80) {
                                             val rightCrop = Bitmap.createBitmap(pageBitmap, qrHalfLeft, top, qrHalfW, cropH)
@@ -355,6 +388,7 @@ object PdfClassRosterParser {
     // ---------------------------------------------------------
 
     private data class PdfStreamChunk(
+        val objNum: Int?,
         val dictHeader: String,
         val payloadBytes: ByteArray
     )
@@ -362,6 +396,7 @@ object PdfClassRosterParser {
     private fun extractPdfStreams(pdfBytes: ByteArray): List<PdfStreamChunk> {
         val rawLatin = String(pdfBytes, Charsets.ISO_8859_1)
         val chunks = mutableListOf<PdfStreamChunk>()
+        val objHeaderRegex = Regex("(\\d+)\\s+\\d+\\s+obj\\b")
         var searchFrom = 0
 
         while (searchFrom < rawLatin.length) {
@@ -387,8 +422,11 @@ object PdfClassRosterParser {
                 dataEnd--
             }
 
-            val dictLookbackStart = (streamIdx - 512).coerceAtLeast(0)
+            val windowStart = (streamIdx - 2048).coerceAtLeast(0)
+            val prevEndObj = rawLatin.lastIndexOf("endobj", streamIdx)
+            val dictLookbackStart = maxOf(windowStart, if (prevEndObj >= 0) prevEndObj + 6 else 0)
             val dictHeader = rawLatin.substring(dictLookbackStart, streamIdx)
+            val objNum = objHeaderRegex.findAll(dictHeader).lastOrNull()?.groupValues?.getOrNull(1)?.toIntOrNull()
             val rawSlice = pdfBytes.copyOfRange(dataStart, dataEnd.coerceAtLeast(dataStart))
 
             val isFlate = dictHeader.contains("/FlateDecode", ignoreCase = true) ||
@@ -399,12 +437,12 @@ object PdfClassRosterParser {
             } else {
                 rawSlice
             }
-            chunks.add(PdfStreamChunk(dictHeader = dictHeader, payloadBytes = decoded))
+            chunks.add(PdfStreamChunk(objNum = objNum, dictHeader = dictHeader, payloadBytes = decoded))
             searchFrom = endStreamIdx + 9
         }
 
         if (chunks.isEmpty()) {
-            chunks.add(PdfStreamChunk(dictHeader = "", payloadBytes = pdfBytes))
+            chunks.add(PdfStreamChunk(objNum = null, dictHeader = "", payloadBytes = pdfBytes))
         }
         return chunks
     }
@@ -460,10 +498,8 @@ object PdfClassRosterParser {
                 return decodeUtf16BeHex(clean.substring(4))
             }
             if (exactHexToText.isNotEmpty()) {
-                // Check whole token first
                 exactHexToText[clean]?.let { return it }
 
-                // Chunk as 4-hex (2-byte CID) or 2-hex (1-byte glyph)
                 if (clean.length % 4 == 0) {
                     val sb = StringBuilder()
                     var matchedAll = true
@@ -497,7 +533,6 @@ object PdfClassRosterParser {
                 }
             }
 
-            // Try UTF-16BE if interleaved 00XX pattern
             if (clean.length >= 4 && clean.length % 4 == 0) {
                 val zeroHighCount = (clean.indices step 4).count { clean[it] == '0' && clean[it + 1] == '0' }
                 if (zeroHighCount * 2 >= clean.length / 4) {
@@ -505,7 +540,6 @@ object PdfClassRosterParser {
                 }
             }
 
-            // Fallback: 1-byte WinAnsi / ISO-8859-1
             val out = StringBuilder()
             val evenLen = clean.length - (clean.length % 2)
             for (i in 0 until evenLen step 2) {
@@ -518,47 +552,126 @@ object PdfClassRosterParser {
         }
     }
 
-    private fun parseToUnicodeCmaps(chunks: List<PdfStreamChunk>): ToUnicodeLookup {
-        val map = hashMapOf<String, String>()
-        val bfCharRegex = Regex("<([0-9A-Fa-f]+)>\\s*<([0-9A-Fa-f]+)>")
-        val bfRangeScalarRegex = Regex("<([0-9A-Fa-f]+)>\\s*<([0-9A-Fa-f]+)>\\s*<([0-9A-Fa-f]+)>")
+    private class ToUnicodeCmapContext(
+        private val fontAliasToLookup: Map<String, ToUnicodeLookup>,
+        private val fallbackLookup: ToUnicodeLookup
+    ) {
+        fun lookupForFont(fontAlias: String?): ToUnicodeLookup {
+            if (!fontAlias.isNullOrBlank()) {
+                fontAliasToLookup[fontAlias]?.let { return it }
+            }
+            return fallbackLookup
+        }
+    }
+
+    private fun parseSingleCmapContent(content: String, targetMap: MutableMap<String, String>) {
+        val bfCharRegex = Regex("<([0-9A-Fa-f\\s]+)>\\s*<([0-9A-Fa-f\\s]+)>")
+        val bfRangeScalarRegex = Regex("<([0-9A-Fa-f\\s]+)>\\s*<([0-9A-Fa-f\\s]+)>\\s*<([0-9A-Fa-f\\s]+)>")
+        val bfRangeArrayRegex = Regex("<([0-9A-Fa-f\\s]+)>\\s*<([0-9A-Fa-f\\s]+)>\\s*\\[(.*?)\\]", RegexOption.DOT_MATCHES_ALL)
+        val hexTokenRegex = Regex("<([0-9A-Fa-f\\s]+)>")
+
+        val bfCharBlocks = Regex("beginbfchar(.*?)endbfchar", RegexOption.DOT_MATCHES_ALL)
+            .findAll(content)
+        for (block in bfCharBlocks) {
+            for (entry in bfCharRegex.findAll(block.groupValues[1])) {
+                val src = entry.groupValues[1].filter { !it.isWhitespace() }.uppercase(Locale.US)
+                val dst = decodeUtf16BeHex(entry.groupValues[2].filter { !it.isWhitespace() }.uppercase(Locale.US))
+                if (src.isNotEmpty() && dst.isNotEmpty()) targetMap[src] = dst
+            }
+        }
+
+        val bfRangeBlocks = Regex("beginbfrange(.*?)endbfrange", RegexOption.DOT_MATCHES_ALL)
+            .findAll(content)
+        for (block in bfRangeBlocks) {
+            val body = block.groupValues[1]
+            for (entry in bfRangeArrayRegex.findAll(body)) {
+                val startHex = entry.groupValues[1].filter { !it.isWhitespace() }.uppercase(Locale.US)
+                val endHex = entry.groupValues[2].filter { !it.isWhitespace() }.uppercase(Locale.US)
+                val start = startHex.toIntOrNull(16) ?: continue
+                val end = endHex.toIntOrNull(16) ?: continue
+                val dstTokens = hexTokenRegex.findAll(entry.groupValues[3])
+                    .map { it.groupValues[1].filter { ch -> !ch.isWhitespace() }.uppercase(Locale.US) }
+                    .toList()
+                val count = minOf((end - start).coerceIn(0, 512), dstTokens.size - 1)
+                for (offset in 0..count) {
+                    val key = (start + offset).toString(16).uppercase(Locale.US).padStart(startHex.length, '0')
+                    val dst = decodeUtf16BeHex(dstTokens[offset])
+                    if (dst.isNotEmpty()) targetMap[key] = dst
+                }
+            }
+            for (entry in bfRangeScalarRegex.findAll(body)) {
+                val startHex = entry.groupValues[1].filter { !it.isWhitespace() }.uppercase(Locale.US)
+                val endHex = entry.groupValues[2].filter { !it.isWhitespace() }.uppercase(Locale.US)
+                val dstStartHex = entry.groupValues[3].filter { !it.isWhitespace() }.uppercase(Locale.US)
+                val start = startHex.toIntOrNull(16) ?: continue
+                val end = endHex.toIntOrNull(16) ?: continue
+                val dstStart = dstStartHex.toIntOrNull(16) ?: continue
+                val count = (end - start).coerceIn(0, 512)
+                for (offset in 0..count) {
+                    val key = (start + offset).toString(16)
+                        .uppercase(Locale.US)
+                        .padStart(startHex.length, '0')
+                    val ch = (dstStart + offset).toChar()
+                    targetMap[key] = ch.toString()
+                }
+            }
+        }
+    }
+
+    private fun buildToUnicodeCmapContext(
+        pdfBytes: ByteArray,
+        chunks: List<PdfStreamChunk>
+    ): ToUnicodeCmapContext {
+        val globalMap = hashMapOf<String, String>()
+        val cmapByObjNum = hashMapOf<Int, ToUnicodeLookup>()
 
         for (chunk in chunks) {
             val content = String(chunk.payloadBytes, Charsets.ISO_8859_1)
             if (!content.contains("beginbfchar") && !content.contains("beginbfrange")) continue
+            val localMap = hashMapOf<String, String>()
+            parseSingleCmapContent(content, localMap)
+            if (localMap.isNotEmpty()) {
+                globalMap.putAll(localMap)
+                if (chunk.objNum != null) {
+                    cmapByObjNum[chunk.objNum] = ToUnicodeLookup(localMap)
+                }
+            }
+        }
 
-            val bfCharBlocks = Regex("beginbfchar(.*?)endbfchar", RegexOption.DOT_MATCHES_ALL)
-                .findAll(content)
-            for (block in bfCharBlocks) {
-                for (entry in bfCharRegex.findAll(block.groupValues[1])) {
-                    val src = entry.groupValues[1].uppercase(Locale.US)
-                    val dst = decodeUtf16BeHex(entry.groupValues[2].uppercase(Locale.US))
-                    if (dst.isNotEmpty()) map[src] = dst
+        val fontAliasToLookup = hashMapOf<String, ToUnicodeLookup>()
+        if (cmapByObjNum.isNotEmpty()) {
+            val rawLatin = String(pdfBytes, Charsets.ISO_8859_1)
+            val fontObjToCmap = hashMapOf<Int, ToUnicodeLookup>()
+
+            val objRegex = Regex("(\\d+)\\s+\\d+\\s+obj\\b(.*?)(?:stream\\r?\\n|endobj\\b)", RegexOption.DOT_MATCHES_ALL)
+            val toUnicodeRefRegex = Regex("/ToUnicode\\s+(\\d+)\\s+0\\s+R")
+            for (match in objRegex.findAll(rawLatin)) {
+                val objNum = match.groupValues[1].toIntOrNull() ?: continue
+                val body = match.groupValues[2]
+                val cmapRef = toUnicodeRefRegex.find(body)?.groupValues?.getOrNull(1)?.toIntOrNull()
+                if (cmapRef != null) {
+                    cmapByObjNum[cmapRef]?.let { fontObjToCmap[objNum] = it }
                 }
             }
 
-            val bfRangeBlocks = Regex("beginbfrange(.*?)endbfrange", RegexOption.DOT_MATCHES_ALL)
-                .findAll(content)
-            for (block in bfRangeBlocks) {
-                for (entry in bfRangeScalarRegex.findAll(block.groupValues[1])) {
-                    val startHex = entry.groupValues[1].uppercase(Locale.US)
-                    val endHex = entry.groupValues[2].uppercase(Locale.US)
-                    val dstStartHex = entry.groupValues[3].uppercase(Locale.US)
-                    val start = startHex.toIntOrNull(16) ?: continue
-                    val end = endHex.toIntOrNull(16) ?: continue
-                    val dstStart = dstStartHex.toIntOrNull(16) ?: continue
-                    val count = (end - start).coerceIn(0, 512)
-                    for (offset in 0..count) {
-                        val key = (start + offset).toString(16)
-                            .uppercase(Locale.US)
-                            .padStart(startHex.length, '0')
-                        val ch = (dstStart + offset).toChar()
-                        map[key] = ch.toString()
+            if (fontObjToCmap.isNotEmpty()) {
+                val fontDictBlockRegex = Regex("/Font\\s*<<(.*?)>>", RegexOption.DOT_MATCHES_ALL)
+                val fontEntryRegex = Regex("/([A-Za-z0-9_+.-]+)\\s+(\\d+)\\s+0\\s+R")
+                for (dictMatch in fontDictBlockRegex.findAll(rawLatin)) {
+                    for (entry in fontEntryRegex.findAll(dictMatch.groupValues[1])) {
+                        val alias = entry.groupValues[1]
+                        val fontObjNum = entry.groupValues[2].toIntOrNull() ?: continue
+                        val lookup = fontObjToCmap[fontObjNum] ?: continue
+                        fontAliasToLookup.putIfAbsent(alias, lookup)
                     }
                 }
             }
         }
-        return ToUnicodeLookup(map)
+
+        return ToUnicodeCmapContext(
+            fontAliasToLookup = fontAliasToLookup,
+            fallbackLookup = ToUnicodeLookup(globalMap)
+        )
     }
 
     private fun decodeUtf16BeHex(hex: String): String {
@@ -578,7 +691,7 @@ object PdfClassRosterParser {
 
     private fun extractLinesFromStreams(
         chunks: List<PdfStreamChunk>,
-        toUnicode: ToUnicodeLookup
+        cmapContext: ToUnicodeCmapContext
     ): List<String> {
         val allLines = mutableListOf<String>()
 
@@ -597,6 +710,8 @@ object PdfClassRosterParser {
                 val currentLine = StringBuilder()
                 var lastY: Float? = null
                 var curY = 0f
+                var lastNameToken: String? = null
+                var currentToUnicode = cmapContext.lookupForFont(null)
 
                 var i = 0
                 val len = block.length
@@ -619,6 +734,15 @@ object PdfClassRosterParser {
                         ch == '%' -> {
                             while (i < len && block[i] != '\n' && block[i] != '\r') i++
                         }
+                        ch == '/' -> {
+                            val start = i + 1
+                            var end = start
+                            while (end < len && !block[end].isWhitespace() && block[end] !in "()<>[]/%") {
+                                end++
+                            }
+                            lastNameToken = block.substring(start, end)
+                            i = end
+                        }
                         ch == '(' -> {
                             val (literal, nextIdx) = readPdfLiteralString(block, i)
                             i = nextIdx
@@ -626,11 +750,6 @@ object PdfClassRosterParser {
                             if (upcoming == "Tj" || upcoming == "'" || upcoming == "\"") {
                                 if (upcoming == "'" || upcoming == "\"") {
                                     flushLine()
-                                }
-                                if (literal.isNotBlank() && currentLine.isNotEmpty() &&
-                                    !currentLine.last().isWhitespace() && !literal.first().isWhitespace()
-                                ) {
-                                    // Keep same span joined if part of same baseline unless separated
                                 }
                                 currentLine.append(literal)
                             }
@@ -646,12 +765,12 @@ object PdfClassRosterParser {
                                     if (upcoming == "'" || upcoming == "\"") {
                                         flushLine()
                                     }
-                                    currentLine.append(toUnicode.decodeHexString(hexRaw))
+                                    currentLine.append(currentToUnicode.decodeHexString(hexRaw))
                                 }
                             }
                         }
                         ch == '[' -> {
-                            val (arrayText, nextIdx) = readPdfTjArray(block, i, toUnicode)
+                            val (arrayText, nextIdx) = readPdfTjArray(block, i, currentToUnicode)
                             i = nextIdx
                             val upcoming = peekNextOperator(block, i)
                             if (upcoming == "TJ") {
@@ -673,6 +792,10 @@ object PdfClassRosterParser {
                             while (i < len && (block[i].isLetterOrDigit() || block[i] == '*')) i++
                             val op = block.substring(start, i)
                             when (op) {
+                                "Tf" -> {
+                                    currentToUnicode = cmapContext.lookupForFont(lastNameToken)
+                                    numberStack.clear()
+                                }
                                 "Td", "TD" -> {
                                     val ty = numberStack.removeLastOrNull()
                                     val tx = numberStack.removeLastOrNull()
@@ -680,7 +803,7 @@ object PdfClassRosterParser {
                                         curY += ty
                                         if (kotlin.math.abs(ty) > 2.5f) {
                                             flushLine()
-                                        } else if (tx != null && tx > 4f && currentLine.isNotEmpty() && !currentLine.last().isWhitespace()) {
+                                        } else if (tx != null && kotlin.math.abs(tx) > 4f && currentLine.isNotEmpty() && !currentLine.last().isWhitespace()) {
                                             currentLine.append(' ')
                                         }
                                         lastY = curY
@@ -730,7 +853,7 @@ object PdfClassRosterParser {
     }
 
     private fun readPdfLiteralString(source: String, openParenIndex: Int): Pair<String, Int> {
-        val sb = StringBuilder()
+        val rawBytes = ByteArrayOutputStream()
         var i = openParenIndex + 1
         var depth = 1
         val len = source.length
@@ -742,12 +865,12 @@ object PdfClassRosterParser {
                     if (i >= len) break
                     val esc = source[i]
                     when (esc) {
-                        'n' -> sb.append('\n')
-                        'r' -> sb.append('\r')
-                        't' -> sb.append('\t')
-                        'b' -> sb.append('\b')
-                        'f' -> sb.append('\u000C')
-                        '(', ')', '\\' -> sb.append(esc)
+                        'n' -> rawBytes.write('\n'.code)
+                        'r' -> rawBytes.write('\r'.code)
+                        't' -> rawBytes.write('\t'.code)
+                        'b' -> rawBytes.write('\b'.code)
+                        'f' -> rawBytes.write(0x0C)
+                        '(', ')', '\\' -> rawBytes.write(esc.code)
                         in '0'..'7' -> {
                             val octStart = i
                             var octEnd = i + 1
@@ -755,29 +878,39 @@ object PdfClassRosterParser {
                                 octEnd++
                             }
                             val code = source.substring(octStart, octEnd).toIntOrNull(8) ?: 0
-                            sb.append(winAnsiByteToChar(code))
+                            rawBytes.write(code and 0xFF)
                             i = octEnd - 1
                         }
                         '\r' -> {
                             if (i + 1 < len && source[i + 1] == '\n') i++
                         }
                         '\n' -> { /* line continuation */ }
-                        else -> sb.append(esc)
+                        else -> rawBytes.write(esc.code and 0xFF)
                     }
                 }
                 '(' -> {
                     depth++
-                    sb.append('(')
+                    rawBytes.write('('.code)
                 }
                 ')' -> {
                     depth--
-                    if (depth > 0) sb.append(')')
+                    if (depth > 0) rawBytes.write(')'.code)
                 }
-                else -> sb.append(winAnsiByteToChar(c.code and 0xFF))
+                else -> rawBytes.write(c.code and 0xFF)
             }
             i++
         }
-        return sb.toString() to i
+        val bytes = rawBytes.toByteArray()
+        val decoded = if (bytes.size >= 4 && (bytes[0].toInt() and 0xFF) == 0xFE && (bytes[1].toInt() and 0xFF) == 0xFF) {
+            String(bytes, 2, bytes.size - 2, Charsets.UTF_16BE)
+        } else {
+            val sb = StringBuilder(bytes.size)
+            for (b in bytes) {
+                sb.append(winAnsiByteToChar(b.toInt() and 0xFF))
+            }
+            sb.toString()
+        }
+        return decoded to i
     }
 
     private fun readPdfHexString(source: String, openAngleIndex: Int): Pair<String, Int> {

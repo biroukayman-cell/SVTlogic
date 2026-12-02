@@ -136,6 +136,8 @@ import com.example.core.AppLanguage
 import com.example.core.AuthSessionDraft
 import com.example.core.BiometricAuthHelper
 import com.example.core.BiometricAvailability
+import com.example.core.LocalHostActivity
+import com.example.core.PendingFilePickStore
 import com.example.core.QrCodeUtils
 import com.example.core.QrImageAnalyzer
 import com.example.core.QrScanResult
@@ -165,6 +167,7 @@ fun signOutUser(
     scope: CoroutineScope,
     onSignOutComplete: () -> Unit = {}
 ) {
+    PendingFilePickStore.clearAll()
     scope.launch {
         AuthSessionDraft.clear(context)
         runCatching {
@@ -205,6 +208,13 @@ internal fun mapFirebaseAuthError(
     if (e is AuthRestException) {
         val code = e.normalizedAuthCode()
         val desc = "${e.errorDescription} ${e.message.orEmpty()}"
+        if (!isTeacher) {
+            return if (e.isInvalidCredentialsError()) {
+                context.getString(R.string.auth_error_invalid_credentials)
+            } else {
+                context.getString(R.string.student_system_unavailable_error)
+            }
+        }
         return when {
             e.isUserAlreadyExistsError() -> {
                 context.getString(R.string.auth_error_email_in_use)
@@ -214,10 +224,7 @@ internal fun mapFirebaseAuthError(
                 context.getString(R.string.auth_error_weak_password)
             }
             e.isInvalidCredentialsError() -> {
-                context.getString(
-                    if (isTeacher) R.string.auth_error_teacher_invalid_credentials
-                    else R.string.auth_error_invalid_credentials
-                )
+                context.getString(R.string.auth_error_teacher_invalid_credentials)
             }
             code == "emailnotconfirmed" ||
                 desc.contains("Email not confirmed", ignoreCase = true) -> {
@@ -243,6 +250,9 @@ internal fun mapFirebaseAuthError(
             }
             else -> desc.trim().ifBlank { context.getString(R.string.auth_error_generic) }
         }
+    }
+    if (!isTeacher) {
+        return context.getString(R.string.student_system_unavailable_error)
     }
     val rawMsg = buildString {
         append(e.localizedMessage ?: e.message.orEmpty())
@@ -326,8 +336,10 @@ fun AuthScreen(
         hasSavedCredential = savedBiometricSummary != null
     )
 
+    val hostActivity = LocalHostActivity.current
     val launchBiometricSignIn: () -> Unit = {
-        val fragmentActivity = localizedContext.findFragmentActivity()
+        val fragmentActivity = hostActivity
+            ?: localizedContext.findFragmentActivity()
             ?: activityContext.findFragmentActivity()
         if (fragmentActivity == null) {
             errorMessage = localizedContext.getString(R.string.auth_error_generic)
@@ -1023,7 +1035,7 @@ fun AuthScreen(
                                                 }
                                                 if (signedUser == null) {
                                                     isLoading = false
-                                                    errorMessage = localizedContext.getString(R.string.auth_email_not_confirmed)
+                                                    errorMessage = localizedContext.getString(R.string.student_system_unavailable_error)
                                                     return@launch
                                                 }
                                                 val uid = signedUser.id

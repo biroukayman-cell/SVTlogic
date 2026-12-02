@@ -39,6 +39,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -64,15 +65,20 @@ import com.example.core.AuthSessionDraft
 import com.example.core.BiometricAuthHelper
 import com.example.core.DeviceSessionManager
 import com.example.core.LanguagePreferences
+import com.example.core.LocalAppFilePickerController
+import com.example.core.LocalHostActivity
 import com.example.core.NetworkConnectivityObserver
 import com.example.core.NotificationHelper
 import com.example.core.NotificationSyncScheduler
+import com.example.core.PendingFilePickStore
 import com.example.core.SecurityLockManager
 import com.example.core.SupabaseClientProvider
 import com.example.core.ThemeConfig
 import com.example.core.ThemePreferences
 import com.example.core.configureAppCheck
 import com.example.core.rememberLocalizedContext
+import com.example.core.rememberRootAppFilePickerController
+import com.example.core.studentSafeErrorMessage
 import com.example.data.ai.SvtAiRepository
 import com.example.data.offline.OfflineStorageManager
 import com.example.data.repository.SvtRepository
@@ -120,6 +126,7 @@ class MainActivity : FragmentActivity() {
 
             CompositionLocalProvider(
                 LocalContext provides localizedContext,
+                LocalHostActivity provides activityContext,
                 LocalLayoutDirection provides currentLanguage.layoutDirection,
                 LocalActivityResultRegistryOwner provides activityContext,
                 LocalOnBackPressedDispatcherOwner provides activityContext
@@ -212,49 +219,94 @@ fun AppNavigation(
     currentTheme: ThemeConfig,
     onThemeChanged: (ThemeConfig) -> Unit
 ) {
-    val currentUser by SupabaseClientProvider.authStateFlow()
-        .collectAsStateWithLifecycle(initialValue = SupabaseClientProvider.currentUserOrNull())
-    val user = currentUser
-    var isGuestMode by rememberSaveable { mutableStateOf(false) }
+    val filePickerController = rememberRootAppFilePickerController(activityContext.applicationContext)
+    val initialSessionState = remember {
+        SupabaseClientProvider.currentUserOrNull()?.let {
+            SupabaseClientProvider.AuthSessionState.SignedIn(it)
+        } ?: SupabaseClientProvider.AuthSessionState.Initializing
+    }
+    val sessionState by SupabaseClientProvider.authSessionStateFlow()
+        .collectAsStateWithLifecycle(initialValue = initialSessionState)
 
-    LaunchedEffect(user?.id) {
-        if (user == null) {
-            NotificationSyncScheduler.cancelAll(activityContext)
-        } else {
-            isGuestMode = false
-            NotificationSyncScheduler.schedulePeriodicSync(activityContext)
+    var isGuestMode by rememberSaveable { mutableStateOf(false) }
+    var selectedTabName by rememberSaveable { mutableStateOf<String?>(null) }
+    var teacherDashboardSection by rememberSaveable { mutableIntStateOf(0) }
+    var teacherProfileSection by rememberSaveable { mutableIntStateOf(0) }
+    var showAddResourceDialog by rememberSaveable { mutableStateOf(false) }
+
+    fun resetNavigationState() {
+        selectedTabName = null
+        teacherDashboardSection = 0
+        teacherProfileSection = 0
+        showAddResourceDialog = false
+    }
+
+    LaunchedEffect(sessionState) {
+        when (sessionState) {
+            is SupabaseClientProvider.AuthSessionState.SignedOut -> {
+                NotificationSyncScheduler.cancelAll(activityContext)
+                PendingFilePickStore.clearAll()
+                resetNavigationState()
+            }
+            is SupabaseClientProvider.AuthSessionState.SignedIn -> {
+                isGuestMode = false
+                NotificationSyncScheduler.schedulePeriodicSync(activityContext)
+            }
+            SupabaseClientProvider.AuthSessionState.Initializing -> Unit
         }
     }
 
-    if (user == null) {
-        if (isGuestMode) {
-            BackHandler { isGuestMode = false }
-            GuestMainDashboardScreen(
-                currentLanguage = currentLanguage,
-                onLanguageSelected = onLanguageSelected,
-                currentTheme = currentTheme,
-                onThemeChanged = onThemeChanged,
-                onExitGuest = { isGuestMode = false }
-            )
-        } else {
-            AuthScreen(
-                activityContext = activityContext,
-                currentLanguage = currentLanguage,
-                onLanguageSelected = onLanguageSelected,
-                onAuthSuccess = {},
-                onEnterGuestMode = { isGuestMode = true }
-            )
-        }
-    } else {
-        key(user.id) {
-            AuthenticatedSvtFlow(
-                activityContext = activityContext,
-                currentUser = user,
-                currentLanguage = currentLanguage,
-                onLanguageSelected = onLanguageSelected,
-                currentTheme = currentTheme,
-                onThemeChanged = onThemeChanged
-            )
+    CompositionLocalProvider(LocalAppFilePickerController provides filePickerController) {
+        when (val state = sessionState) {
+            SupabaseClientProvider.AuthSessionState.Initializing -> {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator()
+                }
+            }
+
+            SupabaseClientProvider.AuthSessionState.SignedOut -> {
+                if (isGuestMode) {
+                    BackHandler { isGuestMode = false }
+                    GuestMainDashboardScreen(
+                        currentLanguage = currentLanguage,
+                        onLanguageSelected = onLanguageSelected,
+                        currentTheme = currentTheme,
+                        onThemeChanged = onThemeChanged,
+                        onExitGuest = { isGuestMode = false }
+                    )
+                } else {
+                    AuthScreen(
+                        activityContext = activityContext,
+                        currentLanguage = currentLanguage,
+                        onLanguageSelected = onLanguageSelected,
+                        onAuthSuccess = {},
+                        onEnterGuestMode = { isGuestMode = true }
+                    )
+                }
+            }
+
+            is SupabaseClientProvider.AuthSessionState.SignedIn -> {
+                val user = state.user
+                key(user.id) {
+                    AuthenticatedSvtFlow(
+                        activityContext = activityContext,
+                        currentUser = user,
+                        currentLanguage = currentLanguage,
+                        onLanguageSelected = onLanguageSelected,
+                        currentTheme = currentTheme,
+                        onThemeChanged = onThemeChanged,
+                        selectedTabName = selectedTabName,
+                        onSelectTabName = { selectedTabName = it },
+                        teacherDashboardSection = teacherDashboardSection,
+                        onSelectTeacherDashboardSection = { teacherDashboardSection = it },
+                        teacherProfileSection = teacherProfileSection,
+                        onSelectTeacherProfileSection = { teacherProfileSection = it },
+                        showAddResourceDialog = showAddResourceDialog,
+                        onShowAddResourceDialogChange = { showAddResourceDialog = it },
+                        onResetNavState = ::resetNavigationState
+                    )
+                }
+            }
         }
     }
 }
@@ -266,7 +318,16 @@ private fun AuthenticatedSvtFlow(
     currentLanguage: AppLanguage,
     onLanguageSelected: (AppLanguage) -> Unit,
     currentTheme: ThemeConfig,
-    onThemeChanged: (ThemeConfig) -> Unit
+    onThemeChanged: (ThemeConfig) -> Unit,
+    selectedTabName: String?,
+    onSelectTabName: (String) -> Unit,
+    teacherDashboardSection: Int,
+    onSelectTeacherDashboardSection: (Int) -> Unit,
+    teacherProfileSection: Int,
+    onSelectTeacherProfileSection: (Int) -> Unit,
+    showAddResourceDialog: Boolean,
+    onShowAddResourceDialogChange: (Boolean) -> Unit,
+    onResetNavState: () -> Unit
 ) {
     val scope = rememberCoroutineScope()
     val viewModel: SvtMainViewModel = viewModel(
@@ -313,6 +374,7 @@ private fun AuthenticatedSvtFlow(
     }
 
     val onSignOut: () -> Unit = {
+        onResetNavState()
         viewModel.endSession()
         signOutUser(activityContext, scope)
     }
@@ -349,7 +411,11 @@ private fun AuthenticatedSvtFlow(
                     BiometricAuthHelper.updatePasswordIfSaved(activityContext, currentUser.id, newPassword)
                     mustChange = false
                 } catch (e: Exception) {
-                    onboardingLocalError = e.localizedMessage
+                    onboardingLocalError = studentSafeErrorMessage(
+                        context = localizedUiContext,
+                        isStudent = role == "student",
+                        detailedMessage = e.localizedMessage ?: localizedUiContext.getString(R.string.auth_error_generic)
+                    )
                     return@launch
                 }
             }
@@ -482,8 +548,19 @@ private fun AuthenticatedSvtFlow(
         }
 
         is ProfileGateState.Error -> {
+            val isStudentRoleGuess = when {
+                authDraft.role == "student" -> true
+                authDraft.role == "teacher" -> false
+                currentUser.email?.endsWith("@student.bioterre.svt", ignoreCase = true) == true -> true
+                isOwnerAdminEmail -> false
+                else -> true
+            }
             ProfileErrorScreen(
-                message = state.message,
+                message = studentSafeErrorMessage(
+                    context = localizedUiContext,
+                    isStudent = isStudentRoleGuess,
+                    detailedMessage = state.message
+                ),
                 onRetry = {
                     viewModel.clearError()
                     viewModel.retryProfileLoad()
@@ -602,6 +679,14 @@ private fun AuthenticatedSvtFlow(
                             onLanguageSelected = onLanguageSelected,
                             currentTheme = currentTheme,
                             onThemeChanged = onThemeChanged,
+                            selectedTabName = selectedTabName,
+                            onSelectTabName = onSelectTabName,
+                            teacherDashboardSection = teacherDashboardSection,
+                            onSelectTeacherDashboardSection = onSelectTeacherDashboardSection,
+                            teacherProfileSection = teacherProfileSection,
+                            onSelectTeacherProfileSection = onSelectTeacherProfileSection,
+                            showAddResourceDialog = showAddResourceDialog,
+                            onShowAddResourceDialogChange = onShowAddResourceDialogChange,
                             onSignOut = onSignOut
                         )
                     }
@@ -646,6 +731,14 @@ private fun AuthenticatedSvtFlow(
                         onLanguageSelected = onLanguageSelected,
                         currentTheme = currentTheme,
                         onThemeChanged = onThemeChanged,
+                        selectedTabName = selectedTabName,
+                        onSelectTabName = onSelectTabName,
+                        teacherDashboardSection = teacherDashboardSection,
+                        onSelectTeacherDashboardSection = onSelectTeacherDashboardSection,
+                        teacherProfileSection = teacherProfileSection,
+                        onSelectTeacherProfileSection = onSelectTeacherProfileSection,
+                        showAddResourceDialog = showAddResourceDialog,
+                        onShowAddResourceDialogChange = onShowAddResourceDialogChange,
                         onSignOut = onSignOut
                     )
                 }

@@ -14,9 +14,11 @@ import io.github.jan.supabase.postgrest.Postgrest
 import io.github.jan.supabase.realtime.Realtime
 import io.github.jan.supabase.serializer.KotlinXSerializer
 import io.github.jan.supabase.storage.Storage
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -84,6 +86,40 @@ object SupabaseClientProvider {
         }
     }
 
+    sealed interface AuthSessionState {
+        data object Initializing : AuthSessionState
+        data object SignedOut : AuthSessionState
+        data class SignedIn(val user: UserInfo) : AuthSessionState
+    }
+
+    fun authSessionStateFlow(): Flow<AuthSessionState> {
+        return client.auth.sessionStatus
+            .map { status ->
+                when (status) {
+                    is SessionStatus.Authenticated -> {
+                        val u = status.session.user ?: client.auth.currentUserOrNull()
+                        if (u != null) AuthSessionState.SignedIn(u) else AuthSessionState.SignedOut
+                    }
+                    is SessionStatus.NotAuthenticated -> AuthSessionState.SignedOut
+                    is SessionStatus.RefreshFailure -> {
+                        val u = client.auth.currentUserOrNull()
+                        if (u != null) AuthSessionState.SignedIn(u) else AuthSessionState.SignedOut
+                    }
+                    is SessionStatus.Initializing -> {
+                        val u = client.auth.currentUserOrNull()
+                        if (u != null) AuthSessionState.SignedIn(u) else AuthSessionState.Initializing
+                    }
+                }
+            }
+            .distinctUntilChanged { old, new ->
+                when {
+                    old is AuthSessionState.SignedIn && new is AuthSessionState.SignedIn ->
+                        old.user.id == new.user.id && old.user.email == new.user.email
+                    else -> old::class == new::class
+                }
+            }
+    }
+
     fun authStateFlow(): Flow<UserInfo?> {
         return client.auth.sessionStatus
             .map { status ->
@@ -99,7 +135,9 @@ object SupabaseClientProvider {
 
     fun currentUserOrNull(): UserInfo? {
         if (!isConfigured) return null
-        return runCatching { client.auth.currentUserOrNull() }.getOrNull()
+        return runCatching {
+            client.auth.currentSessionOrNull()?.user ?: client.auth.currentUserOrNull()
+        }.getOrNull()
     }
 
     fun currentUserIdOrNull(): String? = currentUserOrNull()?.id
@@ -125,7 +163,7 @@ object SupabaseClientProvider {
             this.email = email.trim()
             this.password = password
         }
-        return client.auth.currentUserOrNull()
+        return client.auth.currentSessionOrNull()?.user ?: client.auth.currentUserOrNull()
     }
 
     suspend fun signUpWithEmail(
@@ -142,7 +180,7 @@ object SupabaseClientProvider {
                 }
             }
         }
-        return client.auth.currentUserOrNull()
+        return client.auth.currentSessionOrNull()?.user ?: client.auth.currentUserOrNull()
     }
 
     suspend fun signOut() {
@@ -183,8 +221,10 @@ object SupabaseClientProvider {
                 this.password = currentPassword
             }
         } finally {
-            runCatching { tempClient.auth.signOut() }
-            runCatching { tempClient.close() }
+            withContext(NonCancellable) {
+                runCatching { tempClient.auth.signOut() }
+                runCatching { tempClient.close() }
+            }
         }
     }
 }

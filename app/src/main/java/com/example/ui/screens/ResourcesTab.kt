@@ -126,6 +126,9 @@ import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
 import com.example.R
 import com.example.core.DocxTextExtractor
+import com.example.core.LocalAppFilePickerController
+import com.example.core.PendingFilePickStore
+import com.example.core.PendingResourcePickEvent
 import com.example.core.TeacherAnalyticsLogic
 import com.example.data.model.CourseResource
 import com.example.data.model.Enrollment
@@ -137,6 +140,7 @@ import com.example.data.offline.PickedFileTooLargeException
 import com.example.data.repository.SvtRepository
 import com.example.ui.components.SvtEmptyStateCard
 import com.example.ui.components.SvtHeroBannerCard
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.ui.theme.SvtCoralError
 import com.example.ui.theme.SvtEmeraldPrimary
 import com.example.ui.theme.SvtOceanSecondary
@@ -186,13 +190,23 @@ fun ResourcesTab(
     ) -> Unit,
     onRecordFileOpened: (CourseResource) -> Unit = {},
     isGuestMode: Boolean = false,
-    onGuestBlocked: () -> Unit = {}
+    onGuestBlocked: () -> Unit = {},
+    showAddDialog: Boolean? = null,
+    onShowAddDialogChange: ((Boolean) -> Unit)? = null
 ) {
     val context = LocalContext.current
 
     var typeFilter by rememberSaveable { mutableStateOf<String?>(null) }
     var searchQuery by rememberSaveable { mutableStateOf("") }
-    var showAddDialog by rememberSaveable { mutableStateOf(false) }
+    var localShowAddDialog by rememberSaveable { mutableStateOf(false) }
+    val resolvedShowAddDialog = showAddDialog ?: localShowAddDialog
+    val setShowAddDialog: (Boolean) -> Unit = { visible ->
+        if (onShowAddDialogChange != null) {
+            onShowAddDialogChange(visible)
+        } else {
+            localShowAddDialog = visible
+        }
+    }
     var showDownloadsManagerDialog by rememberSaveable { mutableStateOf(false) }
 
     var pendingChoiceResourceId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -269,7 +283,7 @@ fun ResourcesTab(
                 } else {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(
-                            onClick = { showAddDialog = true },
+                            onClick = { setShowAddDialog(true) },
                             enabled = !isUploadingResource,
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -733,13 +747,13 @@ fun ResourcesTab(
         }
     }
 
-    if (showAddDialog && selectedClassId != null) {
+    if (resolvedShowAddDialog && selectedClassId != null) {
         AddResourceDialog(
             onSave = { title, desc, type, url, dur, isDownloadable ->
                 onAddResource(selectedClassId, title, desc, type, url, dur, isDownloadable)
-                showAddDialog = false
+                setShowAddDialog(false)
             },
-            onDismiss = { showAddDialog = false }
+            onDismiss = { setShowAddDialog(false) }
         )
     }
 
@@ -2070,19 +2084,54 @@ private fun AddResourceDialog(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var title by remember { mutableStateOf("") }
-    var desc by remember { mutableStateOf("") }
-    var selectedType by remember { mutableStateOf("pdf") }
-    var fileUrl by remember { mutableStateOf("") }
-    var pickedFileLabel by remember { mutableStateOf<String?>(null) }
-    var fileSizeError by remember { mutableStateOf<String?>(null) }
-    var durationText by remember { mutableStateOf("120") }
-    var isDownloadable by remember { mutableStateOf(true) }
-    var isStagingFile by remember { mutableStateOf(false) }
+    val rootFilePicker = LocalAppFilePickerController.current
+    val resourcePickEvent by PendingFilePickStore.resourcePickEvent.collectAsStateWithLifecycle()
+
+    var title by rememberSaveable { mutableStateOf("") }
+    var desc by rememberSaveable { mutableStateOf("") }
+    var selectedType by rememberSaveable { mutableStateOf("pdf") }
+    var fileUrl by rememberSaveable { mutableStateOf("") }
+    var pickedFileLabel by rememberSaveable { mutableStateOf<String?>(null) }
+    var fileSizeError by rememberSaveable { mutableStateOf<String?>(null) }
+    var durationText by rememberSaveable { mutableStateOf("120") }
+    var isDownloadable by rememberSaveable { mutableStateOf(true) }
+    var isLocalStagingFile by rememberSaveable { mutableStateOf(false) }
+    val isStagingFile = isLocalStagingFile || resourcePickEvent is PendingResourcePickEvent.Staging
+
+    LaunchedEffect(resourcePickEvent) {
+        when (val ev = resourcePickEvent) {
+            is PendingResourcePickEvent.Success -> {
+                val staged = ev.staged
+                fileUrl = staged.localFileUri
+                val sizeText = OfflineStorageManager.formatBytesReadable(staged.sizeBytes)
+                pickedFileLabel = "${staged.displayName} • $sizeText"
+                fileSizeError = null
+                if (title.isBlank() && staged.displayName.isNotBlank()) {
+                    title = staged.displayName.substringBeforeLast('.').take(80)
+                }
+                PendingFilePickStore.consumeResourcePickEvent(ev.id)
+            }
+            is PendingResourcePickEvent.TooLarge -> {
+                val maxMb = (ev.maxBytes / (1024L * 1024L)).toInt()
+                fileSizeError = context.getString(R.string.resource_too_large_error, maxMb)
+                pickedFileLabel = null
+                fileUrl = ""
+                PendingFilePickStore.consumeResourcePickEvent(ev.id)
+            }
+            is PendingResourcePickEvent.ReadFailed -> {
+                fileSizeError = context.getString(R.string.resource_read_error)
+                pickedFileLabel = null
+                fileUrl = ""
+                PendingFilePickStore.consumeResourcePickEvent(ev.id)
+            }
+            is PendingResourcePickEvent.Staging,
+            null -> Unit
+        }
+    }
 
     val handlePickedUri: (Uri) -> Unit = { uri ->
         scope.launch {
-            isStagingFile = true
+            isLocalStagingFile = true
             fileSizeError = null
             try {
                 val staged = OfflineStorageManager.stagePickedUriToCache(
@@ -2107,7 +2156,7 @@ private fun AddResourceDialog(
                 pickedFileLabel = null
                 fileUrl = ""
             } finally {
-                isStagingFile = false
+                isLocalStagingFile = false
             }
         }
     }
@@ -2178,20 +2227,29 @@ private fun AddResourceDialog(
                 )
                 OutlinedButton(
                     onClick = {
-                        when (selectedType) {
-                            "image" -> visualMediaLauncher.launch(
-                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                            )
-                            "video" -> visualMediaLauncher.launch(
-                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)
-                            )
-                            else -> documentPickerLauncher.launch(
-                                arrayOf(
-                                    "application/pdf",
-                                    "application/msword",
-                                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                        fileSizeError = null
+                        if (rootFilePicker != null) {
+                            when (selectedType) {
+                                "image" -> rootFilePicker.launchResourceMediaPicker(selectedType, isVideo = false)
+                                "video" -> rootFilePicker.launchResourceMediaPicker(selectedType, isVideo = true)
+                                else -> rootFilePicker.launchResourceDocumentPicker(selectedType)
+                            }
+                        } else {
+                            when (selectedType) {
+                                "image" -> visualMediaLauncher.launch(
+                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
                                 )
-                            )
+                                "video" -> visualMediaLauncher.launch(
+                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)
+                                )
+                                else -> documentPickerLauncher.launch(
+                                    arrayOf(
+                                        "application/pdf",
+                                        "application/msword",
+                                        "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                                    )
+                                )
+                            }
                         }
                     },
                     enabled = !isStagingFile,

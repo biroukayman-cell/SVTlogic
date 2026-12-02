@@ -93,6 +93,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -135,6 +136,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.BuildConfig
 import com.example.R
 import com.example.core.AppThemePalette
@@ -144,7 +146,9 @@ import com.example.core.BiometricAuthHelper
 import com.example.core.BiometricAvailability
 import com.example.core.ExcelParseErrorReason
 import com.example.core.ExcelParseResult
-import com.example.core.ExcelRosterParser
+import com.example.core.LocalAppFilePickerController
+import com.example.core.LocalHostActivity
+import com.example.core.PendingFilePickStore
 import com.example.core.TeacherAnalyticsLogic
 import com.example.core.ImportedStudentRow
 import com.example.core.QrCodeUtils
@@ -161,7 +165,6 @@ import com.example.ui.components.SetupSecurityPinDialog
 import com.example.ui.components.StudentListSortOption
 import com.example.ui.components.SvtEmptyStateCard
 import com.example.ui.components.SvtHeroBannerCard
-import com.example.ui.components.rememberPdfClassImporter
 import com.example.ui.viewmodel.PdfClassCreationDraftInput
 import com.example.data.badges.BadgeCategory
 import com.example.data.badges.BadgeEngine
@@ -323,6 +326,10 @@ fun ProfileAndBadgesTab(
     }
     val levelInfo = remember(profile.xp) { BadgeEngine.computeLevelInfo(profile.xp) }
 
+    val filePickerController = LocalAppFilePickerController.current
+    val hostActivity = LocalHostActivity.current
+    val excelPickEvent by PendingFilePickStore.excelPickEvent.collectAsStateWithLifecycle()
+
     val photoPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri ->
@@ -333,12 +340,12 @@ fun ProfileAndBadgesTab(
         }
     }
 
-    val excelPickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
-    ) { uri ->
-        val targetClass = pendingExcelTargetClass
-        if (uri != null && targetClass != null) {
-            when (val res = ExcelRosterParser.parseUri(context, uri)) {
+    LaunchedEffect(excelPickEvent, teacherClasses) {
+        val ev = excelPickEvent ?: return@LaunchedEffect
+        val targetClass = pendingExcelTargetClass?.takeIf { it.id == ev.targetClassId }
+            ?: teacherClasses.firstOrNull { it.id == ev.targetClassId }
+        if (targetClass != null) {
+            when (val res = ev.result) {
                 is ExcelParseResult.Success -> {
                     parsedPreviewPair = targetClass to res.students
                 }
@@ -352,13 +359,8 @@ fun ProfileAndBadgesTab(
                 }
             }
         }
+        PendingFilePickStore.consumeExcelPickEvent(ev.id)
     }
-
-    val pdfClassImporter = rememberPdfClassImporter(
-        establishments = establishments,
-        onCreateClassesFromPdf = onCreateClassesFromPdf,
-        onShowError = onShowError
-    )
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -1104,7 +1106,7 @@ fun ProfileAndBadgesTab(
                                 val preEst = selectedEstablishmentId
                                     ?.takeUnless { it == TeacherAnalyticsLogic.UNASSIGNED_ESTABLISHMENT_FILTER }
                                     .orEmpty()
-                                pdfClassImporter.launch(preEst)
+                                filePickerController?.launchPdfClassImport(preEst)
                             },
                             enabled = !isImportingRoster,
                             modifier = Modifier.testTag("create_class_from_pdf_button")
@@ -1290,15 +1292,7 @@ fun ProfileAndBadgesTab(
                             OutlinedButton(
                                 onClick = {
                                     pendingExcelTargetClass = svtClass
-                                    excelPickerLauncher.launch(
-                                        arrayOf(
-                                            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                                            "text/csv",
-                                            "text/comma-separated-values",
-                                            "application/vnd.ms-excel",
-                                            "*/*"
-                                        )
-                                    )
+                                    filePickerController?.launchExcelRosterPicker(svtClass.id)
                                 },
                                 enabled = !isImportingRoster,
                                 modifier = Modifier.testTag("import_excel_${svtClass.id}")
@@ -1840,7 +1834,7 @@ fun ProfileAndBadgesTab(
             onRequestImportFromPdf = if (editingClass == null) {
                 {
                     showNewClassDialog = false
-                    pdfClassImporter.launch(preselectedEstIdForNewClass)
+                    filePickerController?.launchPdfClassImport(preselectedEstIdForNewClass)
                 }
             } else null,
             onConfirm = { name, level, year, estId, estName ->
@@ -2092,23 +2086,29 @@ fun ProfileAndBadgesTab(
         EnableBiometricPasswordDialog(
             onConfirmPassword = { password, onError ->
                 val user = SupabaseClientProvider.currentUserOrNull()
-                val fragmentActivity = context.findFragmentActivity()
+                val fragmentActivity = hostActivity ?: context.findFragmentActivity()
+                val isStudentUser = profile.role == "student"
+                val fallbackUnavailable = context.getString(
+                    if (isStudentUser) R.string.student_system_unavailable_error
+                    else R.string.auth_error_generic
+                )
                 if (user == null || fragmentActivity == null) {
-                    onError(context.getString(R.string.auth_error_generic))
+                    onError(fallbackUnavailable)
                 } else {
                     coroutineScope.launch {
                         try {
                             val authEmail = user.email?.takeIf { it.isNotBlank() }
-                                ?: if (profile.role == "student" && profile.massarNumber.isNotBlank()) {
+                                ?: if (isStudentUser && profile.massarNumber.isNotBlank()) {
                                     AuthSessionDraft.massarToAuthEmail(profile.massarNumber)
                                 } else {
                                     profile.email.trim()
                                 }
                             if (authEmail.isBlank()) {
-                                onError(context.getString(R.string.auth_error_generic))
+                                onError(fallbackUnavailable)
                                 return@launch
                             }
                             SupabaseClientProvider.verifyCurrentPassword(authEmail, password)
+                            showEnableBiometricDialog = false
                             BiometricAuthHelper.authenticate(
                                 activity = fragmentActivity,
                                 title = context.getString(R.string.biometric_prompt_title),
@@ -2116,7 +2116,7 @@ fun ProfileAndBadgesTab(
                                 negativeButtonText = context.getString(R.string.cancel),
                                 onSuccess = {
                                     val saved = BiometricAuthHelper.saveCredential(
-                                        context,
+                                        context.applicationContext,
                                         SavedBiometricCredential(
                                             userId = user.id,
                                             role = profile.role.ifBlank { "student" },
@@ -2128,36 +2128,38 @@ fun ProfileAndBadgesTab(
                                     )
                                     if (saved) {
                                         isBiometricEnabled = true
-                                        showEnableBiometricDialog = false
                                         Toast.makeText(
                                             context,
                                             context.getString(R.string.biometric_enabled_toast),
                                             Toast.LENGTH_SHORT
                                         ).show()
                                     } else {
-                                        onError(context.getString(R.string.auth_error_generic))
+                                        onShowError(fallbackUnavailable)
                                     }
                                 },
                                 onError = { err ->
-                                    onError(err ?: context.getString(R.string.cancel))
+                                    if (!err.isNullOrBlank()) {
+                                        onShowError(err)
+                                    }
                                 }
                             )
                         } catch (e: AuthRestException) {
                             val raw = "${e.errorDescription} ${e.message.orEmpty()}"
-                            val msg = if (e.isInvalidCredentialsError()) {
-                                context.getString(R.string.password_current_incorrect)
-                            } else {
-                                raw.trim().ifBlank { context.getString(R.string.auth_error_generic) }
+                            val msg = when {
+                                e.isInvalidCredentialsError() -> context.getString(R.string.password_current_incorrect)
+                                isStudentUser -> context.getString(R.string.student_system_unavailable_error)
+                                else -> raw.trim().ifBlank { context.getString(R.string.auth_error_generic) }
                             }
                             onError(msg)
                         } catch (e: Exception) {
                             val raw = e.localizedMessage.orEmpty()
-                            val msg = if (raw.contains("credential", ignoreCase = true) ||
-                                raw.contains("invalid login", ignoreCase = true)
-                            ) {
-                                context.getString(R.string.password_current_incorrect)
-                            } else {
-                                raw.ifBlank { context.getString(R.string.auth_error_generic) }
+                            val msg = when {
+                                raw.contains("credential", ignoreCase = true) ||
+                                    raw.contains("invalid login", ignoreCase = true) -> {
+                                    context.getString(R.string.password_current_incorrect)
+                                }
+                                isStudentUser -> context.getString(R.string.student_system_unavailable_error)
+                                else -> raw.ifBlank { context.getString(R.string.auth_error_generic) }
                             }
                             onError(msg)
                         }

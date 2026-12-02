@@ -174,6 +174,116 @@ class PdfClassRosterParserTest {
         )
     }
 
+    @Test
+    fun parseBytes_perFontToUnicodeCmaps_disambiguatesSharedCidsAcrossFonts() {
+        // Both Font F1 and F2 map CID <0001>/<0002>, etc., to different characters.
+        val f1Text = "Classe : 2Bac SVT B\n2025-2026\n"
+        val f2Text = "Salma Bennani\nK112233445\n"
+
+        val f1Chars = f1Text.toList().distinct()
+        val f2Chars = f2Text.toList().distinct()
+        val f1Map = f1Chars.withIndex().associate { (i, c) -> c to (i + 1) }
+        val f2Map = f2Chars.withIndex().associate { (i, c) -> c to (i + 1) }
+
+        fun buildCmap(chars: List<Char>, map: Map<Char, Int>): ByteArray = buildString {
+            append("/CIDInit /ProcSet findresource begin\nbegincmap\n")
+            append("${chars.size} beginbfchar\n")
+            chars.forEach { ch ->
+                val cid = map[ch]!!.toString(16).uppercase().padStart(4, '0')
+                val uni = ch.code.toString(16).uppercase().padStart(4, '0')
+                append("<$cid> <$uni>\n")
+            }
+            append("endbfchar\nendcmap\n")
+        }.toByteArray(Charsets.ISO_8859_1)
+
+        fun encodeHex(text: String, map: Map<Char, Int>): String =
+            text.toList().joinToString("") { map[it]!!.toString(16).uppercase().padStart(4, '0') }
+
+        val contentStream = buildString {
+            append("BT\n")
+            append("/F1 12 Tf 1 0 0 1 30 780 Tm <${encodeHex("Classe : 2Bac SVT B", f1Map)}> Tj\n")
+            append("/F1 12 Tf 1 0 0 1 30 760 Tm <${encodeHex("2025-2026", f1Map)}> Tj\n")
+            append("/F2 12 Tf 1 0 0 1 30 730 Tm <${encodeHex("Salma Bennani", f2Map)}> Tj\n")
+            append("/F2 12 Tf 1 0 0 1 30 710 Tm <${encodeHex("K112233445", f2Map)}> Tj\n")
+            append("ET\n")
+        }.toByteArray(Charsets.ISO_8859_1)
+
+        // Object layout:
+        // 1: Page with /Resources << /Font << /F1 2 0 R /F2 3 0 R >> >> /Contents 6 0 R
+        // 2: Font F1 with /ToUnicode 4 0 R
+        // 3: Font F2 with /ToUnicode 5 0 R
+        // 4: CMap F1
+        // 5: CMap F2
+        // 6: Content stream
+        val out = ByteArrayOutputStream()
+        out.write("%PDF-1.4\n".toByteArray(Charsets.ISO_8859_1))
+        out.write("1 0 obj\n<< /Type /Page /Resources << /Font << /F1 2 0 R /F2 3 0 R >> >> /Contents 6 0 R >>\nendobj\n".toByteArray(Charsets.ISO_8859_1))
+        out.write("2 0 obj\n<< /Type /Font /Subtype /Type0 /ToUnicode 4 0 R >>\nendobj\n".toByteArray(Charsets.ISO_8859_1))
+        out.write("3 0 obj\n<< /Type /Font /Subtype /Type0 /ToUnicode 5 0 R >>\nendobj\n".toByteArray(Charsets.ISO_8859_1))
+        val cmap1 = buildCmap(f1Chars, f1Map)
+        out.write("4 0 obj\n<< /Length ${cmap1.size} >>\nstream\n".toByteArray(Charsets.ISO_8859_1))
+        out.write(cmap1)
+        out.write("\nendstream\nendobj\n".toByteArray(Charsets.ISO_8859_1))
+        val cmap2 = buildCmap(f2Chars, f2Map)
+        out.write("5 0 obj\n<< /Length ${cmap2.size} >>\nstream\n".toByteArray(Charsets.ISO_8859_1))
+        out.write(cmap2)
+        out.write("\nendstream\nendobj\n".toByteArray(Charsets.ISO_8859_1))
+        out.write("6 0 obj\n<< /Length ${contentStream.size} >>\nstream\n".toByteArray(Charsets.ISO_8859_1))
+        out.write(contentStream)
+        out.write("\nendstream\nendobj\n%%EOF\n".toByteArray(Charsets.ISO_8859_1))
+
+        val result = PdfClassRosterParser.parseBytes(out.toByteArray(), "MultiFont.pdf")
+        assertTrue("Expected Success but got $result", result is PdfClassParseResult.Success)
+        val draft = (result as PdfClassParseResult.Success).drafts.single()
+        assertEquals("2Bac SVT B", draft.suggestedClassName)
+        assertEquals("2025-2026", draft.suggestedAcademicYear)
+        assertEquals(1, draft.students.size)
+        assertEquals("Salma Bennani", draft.students[0].fullName)
+        assertEquals("K112233445", draft.students[0].massarNumber)
+    }
+
+    @Test
+    fun parseBytes_beginBfRangeArrayAndUtf16BeBom_decodesStudentsCleanly() {
+        val cmapStream = """
+            begincmap
+            1 beginbfrange
+            <0001> <0004> [<004B> <0031> <0032> <0033>]
+            endbfrange
+            1 beginbfrange
+            <0010> <0015> <0034>
+            endbfrange
+            endcmap
+        """.trimIndent()
+
+        // UTF-16BE BOM literal for student name + range-mapped hex string for Massar K123456789
+        val utf16NameBytes = byteArrayOf(0xFE.toByte(), 0xFF.toByte()) +
+            "Yassine Fassi".toByteArray(Charsets.UTF_16BE)
+        val contentOut = ByteArrayOutputStream()
+        contentOut.write("BT 1 0 0 1 30 780 Tm (".toByteArray(Charsets.ISO_8859_1))
+        utf16NameBytes.forEach { b ->
+            val u = b.toInt() and 0xFF
+            if (u == '('.code || u == ')'.code || u == '\\'.code) {
+                contentOut.write('\\'.code)
+            }
+            contentOut.write(u)
+        }
+        contentOut.write(") Tj\n1 0 0 1 30 755 Tm <0001000200030004001000110012001300140015> Tj\nET\n".toByteArray(Charsets.ISO_8859_1))
+
+        val pdfBytes = buildMinimalPdfWithStreams(
+            streams = listOf(
+                cmapStream.toByteArray(Charsets.ISO_8859_1) to false,
+                contentOut.toByteArray() to false
+            )
+        )
+
+        val result = PdfClassRosterParser.parseBytes(pdfBytes, "Classe_1Bac_A.pdf")
+        assertTrue("Expected Success but got $result", result is PdfClassParseResult.Success)
+        val draft = (result as PdfClassParseResult.Success).drafts.single()
+        assertEquals(1, draft.students.size)
+        assertEquals("Yassine Fassi", draft.students[0].fullName)
+        assertEquals("K123456789", draft.students[0].massarNumber)
+    }
+
     private fun compressFlate(raw: ByteArray): ByteArray {
         val deflater = Deflater()
         deflater.setInput(raw)

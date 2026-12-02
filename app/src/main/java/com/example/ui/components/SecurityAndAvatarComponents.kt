@@ -75,6 +75,7 @@ import com.example.R
 import com.example.core.AvatarStorageHelper
 import com.example.core.BiometricAuthHelper
 import com.example.core.BiometricAvailability
+import com.example.core.LocalHostActivity
 import com.example.core.PinVerifyResult
 import com.example.core.SecurityLockManager
 import com.example.core.findFragmentActivity
@@ -250,6 +251,7 @@ fun SecurityPinLockScreen(
     onSignOut: () -> Unit
 ) {
     val context = LocalContext.current
+    val hostActivity = LocalHostActivity.current
     var enteredPin by remember { mutableStateOf("") }
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var lockoutSeconds by remember {
@@ -261,7 +263,7 @@ fun SecurityPinLockScreen(
     }
 
     fun triggerBiometricUnlock() {
-        val fragmentActivity = context.findFragmentActivity() ?: return
+        val fragmentActivity = hostActivity ?: context.findFragmentActivity() ?: return
         BiometricAuthHelper.authenticate(
             activity = fragmentActivity,
             title = context.getString(R.string.biometric_prompt_title),

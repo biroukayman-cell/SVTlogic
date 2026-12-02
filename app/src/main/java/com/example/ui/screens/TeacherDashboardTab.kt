@@ -89,6 +89,7 @@ import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.core.AppLanguage
 import com.example.core.ClassGlobalQuestionStats
+import com.example.core.LocalAppFilePickerController
 import com.example.core.StudentClassQuestionStats
 import com.example.core.StudentQcmResultSummary
 import com.example.core.TeacherAnalyticsLogic
@@ -114,7 +115,6 @@ import com.example.ui.components.StudentQuizAnswersReviewDialog
 import com.example.ui.components.StudentQuizReviewEntry
 import com.example.ui.components.SvtEmptyStateCard
 import com.example.ui.components.SvtHeroBannerCard
-import com.example.ui.components.rememberPdfClassImporter
 import com.example.ui.viewmodel.PdfClassCreationDraftInput
 import com.example.ui.theme.SvtCoralError
 import com.example.ui.theme.SvtEmeraldPrimary
@@ -252,11 +252,7 @@ fun TeacherDashboardTab(
         teacherClasses.count { it.establishmentId.isBlank() }
     }
 
-    val pdfClassImporter = rememberPdfClassImporter(
-        establishments = establishments,
-        onCreateClassesFromPdf = onCreateClassesFromPdf,
-        onShowError = onShowError
-    )
+    val filePickerController = LocalAppFilePickerController.current
 
     Column(modifier = Modifier.fillMaxSize()) {
         LazyRow(
@@ -419,7 +415,7 @@ fun TeacherDashboardTab(
                         showClassDialog = true
                     },
                     onCreateClassFromPdfClick = { estId ->
-                        pdfClassImporter.launch(estId)
+                        filePickerController?.launchPdfClassImport(estId)
                     },
                     onEditClassClick = { cls ->
                         editingClass = cls
@@ -507,7 +503,7 @@ fun TeacherDashboardTab(
             onRequestImportFromPdf = if (editingClass == null) {
                 {
                     showClassDialog = false
-                    pdfClassImporter.launch(preselectedEstIdForNewClass)
+                    filePickerController?.launchPdfClassImport(preselectedEstIdForNewClass)
                 }
             } else null,
             onConfirm = { name, level, year, estId, estName ->

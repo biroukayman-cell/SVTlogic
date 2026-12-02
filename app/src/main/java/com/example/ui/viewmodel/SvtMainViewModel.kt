@@ -11,10 +11,15 @@ import com.example.core.AppUpdateUrlHelper
 import com.example.core.AuthSessionDraft
 import com.example.core.AvatarStorageHelper
 import com.example.core.BiometricAuthHelper
+import com.example.core.CachedPdfFileInput
 import com.example.core.ConnectivityObserver
 import com.example.core.DeviceSessionManager
 import com.example.core.ImportedStudentRow
 import com.example.core.NotificationHelper
+import com.example.core.ParsedPdfClassDraft
+import com.example.core.PdfClassParseErrorReason
+import com.example.core.PdfClassParseResult
+import com.example.core.PdfClassRosterParser
 import com.example.core.SvtBackgroundNotificationWorker
 import com.example.core.SvtLabLogic
 import com.example.core.TeacherAnalyticsLogic
@@ -23,6 +28,8 @@ import com.example.core.catchPreservingLast
 import com.example.core.isAppCheckError
 import com.example.core.isPermissionDeniedError
 import com.example.core.isQuotaExceededError
+import com.example.core.studentSafeErrorMessage
+import com.example.core.userFriendlyErrorForRole
 import com.example.core.userFriendlyFirestoreErrorMessage
 import com.example.data.ai.AiAppCheckException
 import com.example.data.ai.AiQuotaExceededException
@@ -64,8 +71,10 @@ import io.github.jan.supabase.auth.exception.AuthRestException
 import io.github.jan.supabase.auth.providers.builtin.Email
 import io.github.jan.supabase.postgrest.exception.PostgrestRestException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -82,6 +91,7 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import java.util.Locale
@@ -117,6 +127,17 @@ data class PdfClassCreationDraftInput(
     val preferredQrToken: String = "",
     val students: List<ImportedStudentRow>
 )
+
+sealed interface PdfImportUiState {
+    data object Idle : PdfImportUiState
+    data object Parsing : PdfImportUiState
+    data class Preview(
+        val preselectedEstId: String,
+        val drafts: List<ParsedPdfClassDraft>,
+        val hadReadError: Boolean = false
+    ) : PdfImportUiState
+    data class Error(val message: String) : PdfImportUiState
+}
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class SvtMainViewModel(
@@ -271,12 +292,14 @@ class SvtMainViewModel(
                 else ProfileGateState.Ready(resolved)
             },
             onFailure = { err ->
+                val isStudent = isStudentActor()
                 val cachedFallback = optimistic ?: _lastKnownProfile.value
                 if (cachedFallback != null) {
-                    _streamSyncError.value = userFriendlyFirestoreErrorMessage(
-                        context,
-                        err,
-                        err.message ?: context.getString(R.string.permission_denied_error),
+                    _streamSyncError.value = userFriendlyErrorForRole(
+                        context = context,
+                        error = err,
+                        fallback = err.message ?: context.getString(R.string.permission_denied_error),
+                        isStudent = cachedFallback.role == "student" || isStudent,
                         isSelfProfileRead = true
                     )
                     val withAvatar = if (!optimisticAvatar.isNullOrBlank()) {
@@ -285,10 +308,11 @@ class SvtMainViewModel(
                     ProfileGateState.Ready(withAvatar)
                 } else {
                     ProfileGateState.Error(
-                        userFriendlyFirestoreErrorMessage(
-                            context,
-                            err,
-                            err.message ?: "Error loading profile",
+                        userFriendlyErrorForRole(
+                            context = context,
+                            error = err,
+                            fallback = err.message ?: "Error loading profile",
+                            isStudent = isStudent,
                             isSelfProfileRead = true
                         )
                     )
@@ -681,7 +705,28 @@ class SvtMainViewModel(
     private val _isUploadingResource = MutableStateFlow(false)
     val isUploadingResource: StateFlow<Boolean> = _isUploadingResource.asStateFlow()
 
+    private val _pdfImportState = MutableStateFlow<PdfImportUiState>(PdfImportUiState.Idle)
+    val pdfImportState: StateFlow<PdfImportUiState> = _pdfImportState.asStateFlow()
+    private var pdfParseJob: Job? = null
+
     private var streakCheckedThisSession = false
+
+    private fun isStudentActor(): Boolean {
+        val knownProfile = (profileState.value as? ProfileGateState.Ready)?.profile
+            ?: _optimisticProfile.value
+            ?: _lastKnownProfile.value
+        if (knownProfile != null) {
+            return knownProfile.role == "student"
+        }
+        val authEmail = SupabaseClientProvider.currentUserEmailOrNull().orEmpty()
+        if (authEmail.endsWith("@student.bioterre.svt", ignoreCase = true)) {
+            return true
+        }
+        val draft = AuthSessionDraft.load(context)
+        if (draft.role == "student") return true
+        if (draft.role == "teacher") return false
+        return !authEmail.equals(SvtBackgroundNotificationWorker.OWNER_ADMIN_EMAIL, ignoreCase = true)
+    }
 
     init {
         viewModelScope.launch {
@@ -701,6 +746,7 @@ class SvtMainViewModel(
         _lastKnownProfile.value = null
         _lastKnownEnrollment.value = null
         labSearchJob?.cancel()
+        pdfParseJob?.cancel()
         connectivityObserver.stop()
     }
 
@@ -714,8 +760,56 @@ class SvtMainViewModel(
         _actionError.value = null
         _statusMessage.value = null
         _streamSyncError.value = null
+        _pdfImportState.value = PdfImportUiState.Idle
         labSearchJob?.cancel()
         labSearchJob = null
+        pdfParseJob?.cancel()
+        pdfParseJob = null
+    }
+
+    fun processPickedPdfFiles(
+        uiContext: Context,
+        preselectedEstId: String,
+        files: List<CachedPdfFileInput>,
+        hadReadError: Boolean = false
+    ) {
+        pdfParseJob?.cancel()
+        if (files.isEmpty()) {
+            _pdfImportState.value = PdfImportUiState.Error(
+                uiContext.getString(
+                    if (hadReadError) R.string.pdf_class_read_error
+                    else R.string.pdf_class_empty_error
+                )
+            )
+            return
+        }
+        pdfParseJob = viewModelScope.launch {
+            _pdfImportState.value = PdfImportUiState.Parsing
+            val result = withContext(Dispatchers.IO) {
+                PdfClassRosterParser.parseCachedInputs(uiContext.applicationContext, files)
+            }
+            _pdfImportState.value = when (result) {
+                is PdfClassParseResult.Success -> PdfImportUiState.Preview(
+                    preselectedEstId = preselectedEstId,
+                    drafts = result.drafts,
+                    hadReadError = hadReadError
+                )
+                is PdfClassParseResult.Error -> {
+                    val errMsg = when (result.reason) {
+                        PdfClassParseErrorReason.NOT_A_PDF -> uiContext.getString(R.string.pdf_class_not_pdf_error)
+                        PdfClassParseErrorReason.EMPTY_OR_NO_STUDENTS -> uiContext.getString(R.string.pdf_class_empty_error)
+                        PdfClassParseErrorReason.READ_FAILED -> uiContext.getString(R.string.pdf_class_read_error)
+                    }
+                    PdfImportUiState.Error(errMsg)
+                }
+            }
+        }
+    }
+
+    fun dismissPdfImportState() {
+        pdfParseJob?.cancel()
+        pdfParseJob = null
+        _pdfImportState.value = PdfImportUiState.Idle
     }
 
     fun onAuthenticatedSessionResumed() {
@@ -755,10 +849,11 @@ class SvtMainViewModel(
             .firstOrNull()
         if (pgErr == null && error is CancellationException) throw error
         if (isQuotaExceededError(error) || isPermissionDeniedError(error) || pgErr != null) {
-            _streamSyncError.value = userFriendlyFirestoreErrorMessage(
-                context,
-                pgErr ?: error,
-                error.localizedMessage ?: context.getString(R.string.permission_denied_error)
+            _streamSyncError.value = userFriendlyErrorForRole(
+                context = context,
+                error = pgErr ?: error,
+                fallback = error.localizedMessage ?: context.getString(R.string.permission_denied_error),
+                isStudent = isStudentActor()
             )
         }
     }
@@ -847,23 +942,38 @@ class SvtMainViewModel(
                 lastLabSearchKey = null
                 _labSvtSearchState.value = LabSvtSearchState.Error(
                     query = cleanQuery,
-                    message = context.getString(R.string.quota_exceeded_ai_error),
+                    message = studentSafeErrorMessage(
+                        context = context,
+                        isStudent = isStudentActor(),
+                        detailedMessage = context.getString(R.string.quota_exceeded_ai_error)
+                    ),
                     isOfflineOrAppCheck = false
                 )
             } catch (_: AiAppCheckException) {
                 lastLabSearchKey = null
+                val isStudent = isStudentActor()
                 _labSvtSearchState.value = LabSvtSearchState.Error(
                     query = cleanQuery,
-                    message = context.getString(R.string.svt_glossary_offline_miss),
-                    isOfflineOrAppCheck = true
+                    message = if (isStudent) {
+                        context.getString(R.string.student_system_unavailable_error)
+                    } else {
+                        context.getString(R.string.svt_glossary_offline_miss)
+                    },
+                    isOfflineOrAppCheck = !isStudent
                 )
             } catch (e: Exception) {
                 lastLabSearchKey = null
+                val isStudent = isStudentActor()
+                val detailed = context.getString(
+                    R.string.svt_glossary_lookup_error,
+                    userFriendlyFirestoreErrorMessage(context, e, e.localizedMessage ?: "Error")
+                )
                 _labSvtSearchState.value = LabSvtSearchState.Error(
                     query = cleanQuery,
-                    message = context.getString(
-                        R.string.svt_glossary_lookup_error,
-                        userFriendlyFirestoreErrorMessage(context, e, e.localizedMessage ?: "Error")
+                    message = studentSafeErrorMessage(
+                        context = context,
+                        isStudent = isStudent,
+                        detailedMessage = detailed
                     ),
                     isOfflineOrAppCheck = false
                 )
@@ -935,7 +1045,12 @@ class SvtMainViewModel(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                _actionError.value = userFriendlyFirestoreErrorMessage(context, e, "Failed to create profile")
+                _actionError.value = userFriendlyErrorForRole(
+                    context = context,
+                    error = e,
+                    fallback = "Failed to create profile",
+                    isStudent = role == "student" || isStudentActor()
+                )
                 onComplete(false)
             } finally {
                 _isSettingUpProfile.value = false
@@ -1000,10 +1115,12 @@ class SvtMainViewModel(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                _actionError.value = userFriendlyFirestoreErrorMessage(
-                    uiContext ?: context,
-                    e,
-                    "Failed to update profile"
+                val targetContext = uiContext ?: context
+                _actionError.value = userFriendlyErrorForRole(
+                    context = targetContext,
+                    error = e,
+                    fallback = "Failed to update profile",
+                    isStudent = isStudentActor()
                 )
             }
         }
@@ -1025,9 +1142,13 @@ class SvtMainViewModel(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                _actionError.value = uiContext.getString(
-                    R.string.avatar_update_error,
-                    e.localizedMessage ?: "Error"
+                _actionError.value = studentSafeErrorMessage(
+                    context = uiContext,
+                    isStudent = isStudentActor(),
+                    detailedMessage = uiContext.getString(
+                        R.string.avatar_update_error,
+                        e.localizedMessage ?: "Error"
+                    )
                 )
             } finally {
                 _isSavingAvatar.value = false
@@ -1105,7 +1226,12 @@ class SvtMainViewModel(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                _actionError.value = userFriendlyFirestoreErrorMessage(context, e, "Failed to accept terms")
+                _actionError.value = userFriendlyErrorForRole(
+                    context = context,
+                    error = e,
+                    fallback = "Failed to accept terms",
+                    isStudent = currentProfile?.role == "student" || isStudentActor()
+                )
                 onComplete(false)
             } finally {
                 _isAcceptingTerms.value = false
@@ -1120,8 +1246,16 @@ class SvtMainViewModel(
         onResult: (Boolean, String?) -> Unit = { _, _ -> }
     ) {
         val user = SupabaseClientProvider.currentUserOrNull()
+        val isStudent = isStudentActor()
         if (user == null) {
-            onResult(false, uiContext.getString(R.string.auth_error_generic))
+            onResult(
+                false,
+                studentSafeErrorMessage(
+                    uiContext,
+                    isStudent,
+                    uiContext.getString(R.string.auth_error_generic)
+                )
+            )
             return
         }
         viewModelScope.launch {
@@ -1144,6 +1278,7 @@ class SvtMainViewModel(
                     e.isInvalidCredentialsError() -> {
                         uiContext.getString(R.string.password_current_incorrect)
                     }
+                    isStudent -> uiContext.getString(R.string.student_system_unavailable_error)
                     e.statusCode == 401 || raw.contains("reauth", ignoreCase = true) -> {
                         val reauthMsg = uiContext.getString(R.string.password_reauth_required)
                         _actionError.value = reauthMsg
@@ -1159,7 +1294,11 @@ class SvtMainViewModel(
                 ) {
                     uiContext.getString(R.string.password_current_incorrect)
                 } else {
-                    raw.ifBlank { uiContext.getString(R.string.password_change_error) }
+                    studentSafeErrorMessage(
+                        uiContext,
+                        isStudent,
+                        raw.ifBlank { uiContext.getString(R.string.password_change_error) }
+                    )
                 }
                 onResult(false, msg)
             }
@@ -1173,8 +1312,18 @@ class SvtMainViewModel(
         onResult: (ok: Boolean, provisionalPassword: String?, sentResetEmail: String?, error: String?) -> Unit
     ) {
         val user = SupabaseClientProvider.currentUserOrNull()
+        val isStudent = isStudentActor()
         if (user == null) {
-            onResult(false, null, null, uiContext.getString(R.string.auth_error_generic))
+            onResult(
+                false,
+                null,
+                null,
+                studentSafeErrorMessage(
+                    uiContext,
+                    isStudent,
+                    uiContext.getString(R.string.auth_error_generic)
+                )
+            )
             return
         }
         viewModelScope.launch {
@@ -1209,12 +1358,39 @@ class SvtMainViewModel(
                         SupabaseClientProvider.sendPasswordReset(targetEmail)
                         onResult(true, null, targetEmail, null)
                     } catch (mailEx: Exception) {
-                        onResult(false, null, null, mapFirebaseAuthError(uiContext, mailEx))
+                        onResult(
+                            false,
+                            null,
+                            null,
+                            studentSafeErrorMessage(
+                                uiContext,
+                                isStudent,
+                                mapFirebaseAuthError(uiContext, mailEx)
+                            )
+                        )
                     }
                 } else if (targetEmail.isBlank() && e is AuthRestException && e.statusCode == 401) {
-                    onResult(false, null, null, uiContext.getString(R.string.password_forgot_reauth_student))
+                    onResult(
+                        false,
+                        null,
+                        null,
+                        studentSafeErrorMessage(
+                            uiContext,
+                            isStudent,
+                            uiContext.getString(R.string.password_forgot_reauth_student)
+                        )
+                    )
                 } else {
-                    onResult(false, null, null, mapFirebaseAuthError(uiContext, e))
+                    onResult(
+                        false,
+                        null,
+                        null,
+                        studentSafeErrorMessage(
+                            uiContext,
+                            isStudent,
+                            mapFirebaseAuthError(uiContext, e)
+                        )
+                    )
                 }
             }
         }
@@ -1266,8 +1442,10 @@ class SvtMainViewModel(
             } catch (e: Exception) {
                 onResult(false, null, mapFirebaseAuthError(uiContext, e))
             } finally {
-                runCatching { provClient.auth.signOut() }
-                runCatching { provClient.close() }
+                withContext(NonCancellable) {
+                    runCatching { provClient.auth.signOut() }
+                    runCatching { provClient.close() }
+                }
             }
         }
     }
@@ -1388,7 +1566,12 @@ class SvtMainViewModel(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                _actionError.value = userFriendlyFirestoreErrorMessage(context, e, invalidCodeMessage)
+                _actionError.value = userFriendlyErrorForRole(
+                    context = context,
+                    error = e,
+                    fallback = invalidCodeMessage,
+                    isStudent = true
+                )
                 onResult(false)
             } finally {
                 _isJoiningClass.value = false
@@ -1404,7 +1587,12 @@ class SvtMainViewModel(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                _actionError.value = userFriendlyFirestoreErrorMessage(context, e, "Error")
+                _actionError.value = userFriendlyErrorForRole(
+                    context = context,
+                    error = e,
+                    fallback = "Error",
+                    isStudent = true
+                )
             }
         }
     }
@@ -1688,8 +1876,10 @@ class SvtMainViewModel(
                     uiContext.getString(R.string.excel_read_error)
                 )
             } finally {
-                runCatching { provClient.auth.signOut() }
-                runCatching { provClient.close() }
+                withContext(NonCancellable) {
+                    runCatching { provClient.auth.signOut() }
+                    runCatching { provClient.close() }
+                }
                 _isImportingRoster.value = false
             }
         }
@@ -1764,8 +1954,10 @@ class SvtMainViewModel(
                     uiContext.getString(R.string.pdf_class_read_error)
                 )
             } finally {
-                runCatching { provClient.auth.signOut() }
-                runCatching { provClient.close() }
+                withContext(NonCancellable) {
+                    runCatching { provClient.auth.signOut() }
+                    runCatching { provClient.close() }
+                }
                 _isImportingRoster.value = false
             }
         }
@@ -2010,7 +2202,12 @@ class SvtMainViewModel(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                _actionError.value = userFriendlyFirestoreErrorMessage(uiContext, e, "Error")
+                _actionError.value = userFriendlyErrorForRole(
+                    context = uiContext,
+                    error = e,
+                    fallback = "Error",
+                    isStudent = isStudentActor()
+                )
             }
         }
     }
@@ -2162,7 +2359,11 @@ class SvtMainViewModel(
                         } catch (e: Exception) {
                             if (isQuotaExceededError(e)) {
                                 quotaExhausted = true
-                                _actionError.value = uiContext.getString(R.string.quota_exceeded_error)
+                                _actionError.value = studentSafeErrorMessage(
+                                    uiContext,
+                                    isStudentActor(),
+                                    uiContext.getString(R.string.quota_exceeded_error)
+                                )
                                 break
                             }
                             if (isPermanentOfflineSyncFailure(e)) {
@@ -2209,7 +2410,11 @@ class SvtMainViewModel(
                         } catch (e: Exception) {
                             if (isQuotaExceededError(e)) {
                                 quotaExhausted = true
-                                _actionError.value = uiContext.getString(R.string.quota_exceeded_error)
+                                _actionError.value = studentSafeErrorMessage(
+                                    uiContext,
+                                    isStudentActor(),
+                                    uiContext.getString(R.string.quota_exceeded_error)
+                                )
                                 break
                             }
                             if (isPermanentOfflineSyncFailure(e)) {
@@ -2350,9 +2555,13 @@ class SvtMainViewModel(
             } catch (e: CancellationException) {
                 throw e
             } catch (_: LocalUriUnavailableException) {
-                _actionError.value = uiContext.getString(R.string.resource_legacy_local_uri_error)
+                _actionError.value = studentSafeErrorMessage(
+                    uiContext,
+                    isStudentActor(),
+                    uiContext.getString(R.string.resource_legacy_local_uri_error)
+                )
             } catch (e: Exception) {
-                _actionError.value = if (isQuotaExceededError(e)) {
+                val detailed = if (isQuotaExceededError(e)) {
                     uiContext.getString(R.string.quota_exceeded_error)
                 } else {
                     uiContext.getString(
@@ -2360,6 +2569,7 @@ class SvtMainViewModel(
                         e.localizedMessage ?: "Error"
                     )
                 }
+                _actionError.value = studentSafeErrorMessage(uiContext, isStudentActor(), detailed)
             }
         }
     }
@@ -2389,9 +2599,13 @@ class SvtMainViewModel(
             } catch (e: CancellationException) {
                 throw e
             } catch (_: LocalUriUnavailableException) {
-                _actionError.value = uiContext.getString(R.string.resource_legacy_local_uri_error)
+                _actionError.value = studentSafeErrorMessage(
+                    uiContext,
+                    isStudentActor(),
+                    uiContext.getString(R.string.resource_legacy_local_uri_error)
+                )
             } catch (e: Exception) {
-                _actionError.value = if (isQuotaExceededError(e)) {
+                val detailed = if (isQuotaExceededError(e)) {
                     uiContext.getString(R.string.quota_exceeded_error)
                 } else {
                     uiContext.getString(
@@ -2399,6 +2613,7 @@ class SvtMainViewModel(
                         e.localizedMessage ?: "Error"
                     )
                 }
+                _actionError.value = studentSafeErrorMessage(uiContext, isStudentActor(), detailed)
             }
         }
     }
@@ -2600,7 +2815,12 @@ class SvtMainViewModel(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                _actionError.value = userFriendlyFirestoreErrorMessage(context, e, "Error")
+                _actionError.value = userFriendlyErrorForRole(
+                    context = context,
+                    error = e,
+                    fallback = "Error",
+                    isStudent = true
+                )
             }
         }
     }

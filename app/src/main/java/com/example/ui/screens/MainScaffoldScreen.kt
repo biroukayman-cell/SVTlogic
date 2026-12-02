@@ -31,6 +31,7 @@ import androidx.compose.material.icons.filled.Dashboard
 import androidx.compose.material.icons.filled.MenuBook
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.Quiz
 import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.outlined.Biotech
@@ -39,6 +40,7 @@ import androidx.compose.material.icons.outlined.Dashboard
 import androidx.compose.material.icons.outlined.MenuBook
 import androidx.compose.material.icons.outlined.Person
 import androidx.compose.material.icons.outlined.Quiz
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.CircularProgressIndicator
@@ -84,6 +86,8 @@ import com.example.BuildConfig
 import com.example.R
 import com.example.core.AppLanguage
 import com.example.core.NotificationDrawerLogic
+import com.example.core.PendingFilePickStore
+import com.example.core.PendingPdfClassPickEvent
 import com.example.core.StudentCredentialsPdfExporter
 import com.example.core.ThemeConfig
 import com.example.data.demo.GuestDemoData
@@ -94,10 +98,12 @@ import com.example.ui.components.BadgeCelebrationDialog
 import com.example.ui.components.GuestReadOnlyBanner
 import com.example.ui.components.LanguageSwitcherRow
 import com.example.ui.components.NotificationDrawer
+import com.example.ui.components.PdfClassImportPreviewDialog
 import com.example.ui.theme.SvtEmeraldPrimary
 import com.example.ui.theme.SvtWarning
 import com.example.ui.viewmodel.AiQuizState
 import com.example.ui.viewmodel.LabSvtSearchState
+import com.example.ui.viewmodel.PdfImportUiState
 import com.example.ui.viewmodel.SvtMainViewModel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -127,6 +133,14 @@ fun MainDashboardScreen(
     onLanguageSelected: (AppLanguage) -> Unit,
     currentTheme: ThemeConfig,
     onThemeChanged: (ThemeConfig) -> Unit,
+    selectedTabName: String? = null,
+    onSelectTabName: (String) -> Unit = {},
+    teacherDashboardSection: Int = 0,
+    onSelectTeacherDashboardSection: (Int) -> Unit = {},
+    teacherProfileSection: Int = 0,
+    onSelectTeacherProfileSection: (Int) -> Unit = {},
+    showAddResourceDialog: Boolean = false,
+    onShowAddResourceDialogChange: (Boolean) -> Unit = {},
     onSignOut: () -> Unit
 ) {
     val context = LocalContext.current
@@ -134,11 +148,22 @@ fun MainDashboardScreen(
     val visibleTabs = remember(isTeacher) {
         if (isTeacher) SvtTab.entries else SvtTab.entries.filter { it != SvtTab.DASHBOARD }
     }
-    var currentTab by rememberSaveable(isTeacher) {
+    var fallbackTab by rememberSaveable(isTeacher) {
         mutableStateOf(if (isTeacher) SvtTab.DASHBOARD else SvtTab.EXERCISES)
     }
-    var teacherDashboardSection by rememberSaveable { mutableIntStateOf(0) }
-    var teacherProfileSection by rememberSaveable { mutableIntStateOf(0) }
+    val currentTab = remember(selectedTabName, visibleTabs, fallbackTab, isTeacher) {
+        if (selectedTabName != null) {
+            visibleTabs.firstOrNull { it.name == selectedTabName }
+                ?: if (isTeacher) SvtTab.DASHBOARD else SvtTab.EXERCISES
+        } else {
+            if (fallbackTab in visibleTabs) fallbackTab
+            else if (isTeacher) SvtTab.DASHBOARD else SvtTab.EXERCISES
+        }
+    }
+    fun selectTab(tab: SvtTab) {
+        fallbackTab = tab
+        onSelectTabName(tab.name)
+    }
     var showNotificationsSheet by remember { mutableStateOf(false) }
     var showClassMenu by remember { mutableStateOf(false) }
     val snackbarHostState = remember { SnackbarHostState() }
@@ -191,10 +216,25 @@ fun MainDashboardScreen(
     val actionError by viewModel.actionError.collectAsStateWithLifecycle()
     val streamSyncError by viewModel.streamSyncError.collectAsStateWithLifecycle()
     val statusMessage by viewModel.statusMessage.collectAsStateWithLifecycle()
+    val pendingPdfPickEvent by PendingFilePickStore.pdfClassPickEvent.collectAsStateWithLifecycle()
+    val pdfImportState by viewModel.pdfImportState.collectAsStateWithLifecycle()
     var dismissedUpdateId by rememberSaveable { mutableStateOf<String?>(null) }
     var promptErrorsQuizId by rememberSaveable { mutableStateOf<String?>(null) }
     var knownNotificationIds by remember(profile.userId) { mutableStateOf<Set<String>?>(null) }
     var newlyArrivedNotificationIds by remember(profile.userId) { mutableStateOf<Set<String>>(emptySet()) }
+
+    LaunchedEffect(pendingPdfPickEvent, isTeacher) {
+        val ev = pendingPdfPickEvent
+        if (isTeacher && ev is PendingPdfClassPickEvent.FilesReady) {
+            viewModel.processPickedPdfFiles(
+                uiContext = context,
+                preselectedEstId = ev.preselectedEstId,
+                files = ev.files,
+                hadReadError = ev.hadReadError
+            )
+            PendingFilePickStore.consumePdfClassFilesReady(ev.id)
+        }
+    }
 
     LaunchedEffect(profile.userId) {
         if (knownNotificationIds == null) {
@@ -356,7 +396,7 @@ fun MainDashboardScreen(
                             val selected = tab == currentTab
                             NavigationBarItem(
                                 selected = selected,
-                                onClick = { currentTab = tab },
+                                onClick = { selectTab(tab) },
                                 icon = {
                                     Icon(
                                         imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
@@ -391,7 +431,7 @@ fun MainDashboardScreen(
                             val selected = tab == currentTab
                             NavigationRailItem(
                                 selected = selected,
-                                onClick = { currentTab = tab },
+                                onClick = { selectTab(tab) },
                                 icon = {
                                     Icon(
                                         imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
@@ -435,6 +475,7 @@ fun MainDashboardScreen(
                     AnimatedVisibility(visible = !streamSyncError.isNullOrBlank()) {
                         streamSyncError?.let { syncErr ->
                             StreamSyncErrorBanner(
+                                isStudent = !isTeacher,
                                 errorDetail = syncErr,
                                 onRetry = { viewModel.retryAllStreams() },
                                 onDismiss = { viewModel.clearStreamSyncError() }
@@ -446,7 +487,7 @@ fun MainDashboardScreen(
                         when (currentTab) {
                             SvtTab.DASHBOARD -> TeacherDashboardTab(
                                 selectedSection = teacherDashboardSection,
-                                onSelectSection = { teacherDashboardSection = it },
+                                onSelectSection = onSelectTeacherDashboardSection,
                                 selectedClassId = selectedClassId,
                                 teacherClasses = teacherClasses,
                                 teacherEnrollments = teacherEnrollments,
@@ -490,10 +531,10 @@ fun MainDashboardScreen(
                                     promptErrorsQuizId = quiz.id
                                 },
                                 onOpenPendingApprovals = {
-                                    teacherProfileSection = 1
-                                    currentTab = SvtTab.PROFILE
+                                    onSelectTeacherProfileSection(1)
+                                    selectTab(SvtTab.PROFILE)
                                 },
-                                onNavigateToTab = { targetTab -> currentTab = targetTab }
+                                onNavigateToTab = { targetTab -> selectTab(targetTab) }
                             )
 
                             SvtTab.EXERCISES -> ExercisesTab(
@@ -543,8 +584,8 @@ fun MainDashboardScreen(
                                 },
                                 onOpenQcmResults = if (isTeacher) {
                                     {
-                                        teacherDashboardSection = 1
-                                        currentTab = SvtTab.DASHBOARD
+                                        onSelectTeacherDashboardSection(1)
+                                        selectTab(SvtTab.DASHBOARD)
                                     }
                                 } else null,
                                 onAnalyzeQuizErrorsWithAi = if (isTeacher) {
@@ -589,6 +630,8 @@ fun MainDashboardScreen(
                                 downloadedResources = downloadedResources,
                                 downloadingProgress = downloadingProgress,
                                 isUploadingResource = isUploadingResource,
+                                showAddDialog = showAddResourceDialog,
+                                onShowAddDialogChange = onShowAddResourceDialogChange,
                                 onAddResource = { clsId, title, desc, type, url, dur, isDownloadable ->
                                     val notifTitle = context.getString(R.string.tab_resources)
                                     viewModel.addResource(
@@ -830,7 +873,7 @@ fun MainDashboardScreen(
                                     viewModel.updateClassDetails(context, cls, name, level, year, estId, estName)
                                 },
                                 selectedTeacherSection = teacherProfileSection,
-                                onSelectTeacherSection = { teacherProfileSection = it }
+                                onSelectTeacherSection = onSelectTeacherProfileSection
                             )
                         }
                     }
@@ -868,6 +911,68 @@ fun MainDashboardScreen(
             badges = unlockedBadges,
             onDismiss = { viewModel.dismissUnlockedBadges() }
         )
+    }
+
+    if (isTeacher) {
+        val isReadingOrParsingPdf = pendingPdfPickEvent is PendingPdfClassPickEvent.Reading ||
+            pdfImportState is PdfImportUiState.Parsing
+        if (isReadingOrParsingPdf) {
+            AlertDialog(
+                onDismissRequest = {},
+                icon = { Icon(Icons.Filled.PictureAsPdf, contentDescription = null) },
+                title = { Text(stringResource(id = R.string.teacher_create_from_pdf)) },
+                text = {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(14.dp)
+                    ) {
+                        CircularProgressIndicator(modifier = Modifier.size(28.dp))
+                        Text(
+                            text = stringResource(id = R.string.pdf_parsing_progress),
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                    }
+                },
+                confirmButton = {}
+            )
+        }
+
+        when (val importState = pdfImportState) {
+            is PdfImportUiState.Preview -> {
+                PdfClassImportPreviewDialog(
+                    drafts = importState.drafts,
+                    establishments = teacherEstablishments,
+                    preselectedEstablishmentId = importState.preselectedEstId,
+                    onDismiss = { viewModel.dismissPdfImportState() },
+                    onConfirm = { inputs ->
+                        viewModel.dismissPdfImportState()
+                        viewModel.createClassesFromPdfDrafts(context, profile.fullName, inputs)
+                    }
+                )
+            }
+            is PdfImportUiState.Error -> {
+                AlertDialog(
+                    onDismissRequest = { viewModel.dismissPdfImportState() },
+                    icon = { Icon(Icons.Filled.PictureAsPdf, contentDescription = null, tint = MaterialTheme.colorScheme.error) },
+                    title = { Text(stringResource(id = R.string.teacher_create_from_pdf)) },
+                    text = {
+                        Text(
+                            text = importState.message,
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                    },
+                    confirmButton = {
+                        TextButton(onClick = { viewModel.dismissPdfImportState() }) {
+                            Text(stringResource(id = R.string.close))
+                        }
+                    }
+                )
+            }
+            PdfImportUiState.Idle, PdfImportUiState.Parsing -> Unit
+        }
     }
 }
 
@@ -1263,6 +1368,7 @@ private fun AppUpdateAvailableBanner(
 
 @Composable
 private fun StreamSyncErrorBanner(
+    isStudent: Boolean,
     errorDetail: String,
     onRetry: () -> Unit,
     onDismiss: () -> Unit
@@ -1287,18 +1393,26 @@ private fun StreamSyncErrorBanner(
                 modifier = Modifier.size(20.dp)
             )
             Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = stringResource(id = R.string.firestore_sync_warning_banner),
-                    style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.onErrorContainer
-                )
-                Text(
-                    text = errorDetail,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onErrorContainer.copy(alpha = 0.85f),
-                    maxLines = 4,
-                    overflow = TextOverflow.Ellipsis
-                )
+                if (isStudent) {
+                    Text(
+                        text = stringResource(id = R.string.student_system_unavailable_error),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onErrorContainer
+                    )
+                } else {
+                    Text(
+                        text = stringResource(id = R.string.firestore_sync_warning_banner),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onErrorContainer
+                    )
+                    Text(
+                        text = errorDetail,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onErrorContainer.copy(alpha = 0.85f),
+                        maxLines = 4,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
             TextButton(onClick = onRetry) {
                 Text(

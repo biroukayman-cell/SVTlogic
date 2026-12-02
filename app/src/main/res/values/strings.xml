@@ -939,4 +939,5 @@
     <string name="auth_email_not_confirmed">Adresse e-mail non confirmée. Vérifiez votre boîte mail ou désactivez « Confirm email » dans Supabase Authentication pour les comptes élèves Massar.</string>
     <string name="supabase_schema_missing_error">Base de données Supabase non initialisée ou cache obsolète (table introuvable). Exécutez supabase_schema.sql dans Supabase Dashboard → SQL Editor → New query → Run, puis appuyez sur Réessayer.</string>
     <string name="auth_session_expired_error">Votre session Supabase a expiré ou n\'est plus valide. Appuyez sur Réessayer pour rafraîchir ou déconnectez-vous puis reconnectez-vous.</string>
+    <string name="student_system_unavailable_error">Le système est indisponible pour le moment</string>
 </resources>

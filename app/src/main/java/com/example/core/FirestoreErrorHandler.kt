@@ -145,6 +145,40 @@ fun userFriendlyFirestoreErrorMessage(
     return sanitizedFallback.ifBlank { context.getString(R.string.permission_denied_error) }
 }
 
+internal fun resolveRoleErrorText(
+    isStudent: Boolean,
+    studentUnavailableMessage: String,
+    teacherDetailedMessage: String
+): String = if (isStudent) studentUnavailableMessage else teacherDetailedMessage
+
+fun studentSafeErrorMessage(
+    context: Context,
+    isStudent: Boolean,
+    detailedMessage: String
+): String = resolveRoleErrorText(
+    isStudent = isStudent,
+    studentUnavailableMessage = context.getString(R.string.student_system_unavailable_error),
+    teacherDetailedMessage = detailedMessage
+)
+
+fun userFriendlyErrorForRole(
+    context: Context,
+    error: Throwable,
+    fallback: String,
+    isStudent: Boolean,
+    isSelfProfileRead: Boolean = false
+): String {
+    if (isStudent) {
+        return context.getString(R.string.student_system_unavailable_error)
+    }
+    return userFriendlyFirestoreErrorMessage(
+        context = context,
+        error = error,
+        fallback = fallback,
+        isSelfProfileRead = isSelfProfileRead
+    )
+}
+
 private fun maskEmailForLogs(email: String?): String? {
     val clean = email?.trim().orEmpty()
     if (clean.isEmpty()) return null

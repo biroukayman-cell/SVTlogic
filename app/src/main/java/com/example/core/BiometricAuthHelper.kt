@@ -13,6 +13,7 @@ import android.util.Log
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
 import androidx.core.content.ContextCompat
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.fragment.app.FragmentActivity
 import org.json.JSONObject
 import java.security.KeyStore
@@ -20,6 +21,8 @@ import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
+
+val LocalHostActivity = staticCompositionLocalOf<FragmentActivity?> { null }
 
 enum class BiometricAvailability {
     AVAILABLE,
@@ -119,26 +122,45 @@ object BiometricAuthHelper {
         if (credential.userId.isBlank() || credential.email.isBlank() || credential.password.isBlank()) {
             return false
         }
+        val payload = encodeCredentialJson(credential).toByteArray(Charsets.UTF_8)
         return try {
-            val payload = encodeCredentialJson(credential).toByteArray(Charsets.UTF_8)
-            val cipher = Cipher.getInstance(TRANSFORMATION)
-            cipher.init(Cipher.ENCRYPT_MODE, getOrCreateSecretKey())
-            val encrypted = cipher.doFinal(payload)
-            val iv = cipher.iv
-
-            context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                .edit()
-                .putString(KEY_CIPHERTEXT, Base64.encodeToString(encrypted, Base64.NO_WRAP))
-                .putString(KEY_IV, Base64.encodeToString(iv, Base64.NO_WRAP))
-                .putString(KEY_USER_ID, credential.userId)
-                .putString(KEY_ROLE, credential.role)
-                .putString(KEY_DISPLAY_NAME, credential.displayName)
-                .putString(KEY_IDENTIFIER_LABEL, credential.identifierLabel)
-                .commit()
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to encrypt and save biometric credential", e)
-            false
+            encryptAndPersistCredential(context, credential, payload, forceRegenerateKey = false)
+        } catch (firstError: Exception) {
+            Log.w(TAG, "Initial biometric credential encryption failed, regenerating keystore key", firstError)
+            deleteSecretKeyQuietly()
+            try {
+                encryptAndPersistCredential(context, credential, payload, forceRegenerateKey = true)
+            } catch (retryError: Exception) {
+                Log.e(TAG, "Failed to encrypt and save biometric credential after key regeneration", retryError)
+                false
+            }
         }
+    }
+
+    private fun encryptAndPersistCredential(
+        context: Context,
+        credential: SavedBiometricCredential,
+        payload: ByteArray,
+        forceRegenerateKey: Boolean
+    ): Boolean {
+        if (forceRegenerateKey) {
+            deleteSecretKeyQuietly()
+        }
+        val secretKey = getOrCreateSecretKey()
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(Cipher.ENCRYPT_MODE, secretKey)
+        val encrypted = cipher.doFinal(payload)
+        val iv = cipher.iv
+
+        return context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_CIPHERTEXT, Base64.encodeToString(encrypted, Base64.NO_WRAP))
+            .putString(KEY_IV, Base64.encodeToString(iv, Base64.NO_WRAP))
+            .putString(KEY_USER_ID, credential.userId)
+            .putString(KEY_ROLE, credential.role)
+            .putString(KEY_DISPLAY_NAME, credential.displayName)
+            .putString(KEY_IDENTIFIER_LABEL, credential.identifierLabel)
+            .commit()
     }
 
     fun decryptSavedCredential(context: Context): SavedBiometricCredential? {
@@ -200,45 +222,60 @@ object BiometricAuthHelper {
         onSuccess: () -> Unit,
         onError: (String?) -> Unit
     ) {
+        if (activity.isFinishing || activity.isDestroyed) {
+            onError(null)
+            return
+        }
         try {
             val executor = ContextCompat.getMainExecutor(activity)
-            val prompt = BiometricPrompt(
-                activity,
-                executor,
-                object : BiometricPrompt.AuthenticationCallback() {
-                    override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
-                        super.onAuthenticationSucceeded(result)
-                        onSuccess()
-                    }
-
-                    override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
-                        super.onAuthenticationError(errorCode, errString)
-                        if (errorCode == BiometricPrompt.ERROR_NEGATIVE_BUTTON ||
-                            errorCode == BiometricPrompt.ERROR_USER_CANCELED ||
-                            errorCode == BiometricPrompt.ERROR_CANCELED
-                        ) {
-                            onError(null)
-                        } else {
-                            onError(errString.toString())
-                        }
-                    }
-
-                    override fun onAuthenticationFailed() {
-                        super.onAuthenticationFailed()
-                        // System prompt remains open and displays built-in retry feedback.
-                    }
+            executor.execute {
+                if (activity.isFinishing || activity.isDestroyed) {
+                    onError(null)
+                    return@execute
                 }
-            )
-            val promptInfo = BiometricPrompt.PromptInfo.Builder()
-                .setTitle(title)
-                .setSubtitle(subtitle)
-                .setNegativeButtonText(negativeButtonText)
-                .setAllowedAuthenticators(ALLOWED_AUTHENTICATORS)
-                .setConfirmationRequired(false)
-                .build()
-            prompt.authenticate(promptInfo)
+                try {
+                    val prompt = BiometricPrompt(
+                        activity,
+                        executor,
+                        object : BiometricPrompt.AuthenticationCallback() {
+                            override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                                super.onAuthenticationSucceeded(result)
+                                onSuccess()
+                            }
+
+                            override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                                super.onAuthenticationError(errorCode, errString)
+                                if (errorCode == BiometricPrompt.ERROR_NEGATIVE_BUTTON ||
+                                    errorCode == BiometricPrompt.ERROR_USER_CANCELED ||
+                                    errorCode == BiometricPrompt.ERROR_CANCELED
+                                ) {
+                                    onError(null)
+                                } else {
+                                    onError(errString.toString())
+                                }
+                            }
+
+                            override fun onAuthenticationFailed() {
+                                super.onAuthenticationFailed()
+                                // System prompt remains open and displays built-in retry feedback.
+                            }
+                        }
+                    )
+                    val promptInfo = BiometricPrompt.PromptInfo.Builder()
+                        .setTitle(title)
+                        .setSubtitle(subtitle)
+                        .setNegativeButtonText(negativeButtonText)
+                        .setAllowedAuthenticators(ALLOWED_AUTHENTICATORS)
+                        .setConfirmationRequired(false)
+                        .build()
+                    prompt.authenticate(promptInfo)
+                } catch (inner: Exception) {
+                    Log.e(TAG, "Failed to launch BiometricPrompt on main executor", inner)
+                    onError(inner.localizedMessage)
+                }
+            }
         } catch (e: Exception) {
-            Log.e(TAG, "Failed to launch BiometricPrompt", e)
+            Log.e(TAG, "Failed to schedule BiometricPrompt", e)
             onError(e.localizedMessage)
         }
     }

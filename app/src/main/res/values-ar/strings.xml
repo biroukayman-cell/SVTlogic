@@ -939,4 +939,5 @@
     <string name="auth_email_not_confirmed">البريد الإلكتروني غير مؤكد. تفقد بريدك أو عطّل خيار Confirm email في Supabase Authentication لحسابات مسار.</string>
     <string name="supabase_schema_missing_error">قاعدة بيانات Supabase غير مهيأة بعد أو ذاكرة المخطط غير محدثة (الجدول غير موجود). نفّذ ملف supabase_schema.sql داخل Supabase Dashboard → SQL Editor → New query → Run، ثم اضغط على إعادة المحاولة.</string>
     <string name="auth_session_expired_error">انتهت صلاحية جلسة Supabase أو لم تعد صالحة. اضغط على إعادة المحاولة للتحديث أو سجل الخروج ثم أعد تسجيل الدخول.</string>
+    <string name="student_system_unavailable_error">النظام غير متاح حالياً</string>
 </resources>
