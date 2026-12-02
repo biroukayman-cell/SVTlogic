@@ -59,8 +59,10 @@ import com.example.core.AppLanguage
 import com.example.core.ExternalAiAnalysisHelper
 import com.example.core.TeacherAnalyticsLogic
 import com.example.core.TeacherQuizDashboardSummary
+import com.example.data.model.Enrollment
 import com.example.data.model.Quiz
 import com.example.data.model.QuizAttempt
+import com.example.data.model.RosterStudent
 import com.example.data.model.SvtClass
 import com.example.ui.theme.SvtEmeraldPrimary
 import com.example.ui.theme.SvtSuccess
@@ -174,6 +176,8 @@ fun QuizAiErrorsDialog(
     svtClass: SvtClass?,
     attempts: List<QuizAttempt>,
     currentLanguage: AppLanguage,
+    roster: List<RosterStudent> = emptyList(),
+    enrollments: List<Enrollment> = emptyList(),
     onDismiss: () -> Unit
 ) {
     if (quiz == null) return
@@ -184,11 +188,13 @@ fun QuizAiErrorsDialog(
     var pastedAiResponse by rememberSaveable(quiz.id) { mutableStateOf("") }
     var copiedNotice by remember(quiz.id) { mutableStateOf(false) }
 
-    val analysisInput = remember(quiz, svtClass, attempts) {
+    val analysisInput = remember(quiz, svtClass, attempts, roster, enrollments) {
         TeacherAnalyticsLogic.buildQuizFrequentErrorsInput(
             quiz = quiz,
             svtClass = svtClass,
-            attempts = attempts
+            attempts = attempts,
+            roster = roster,
+            enrollments = enrollments
         )
     }
 

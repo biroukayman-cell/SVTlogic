@@ -2463,7 +2463,7 @@ class SvtRepository(
             .firstOrNull()
     }
 
-    suspend fun saveRosterStudent(roster: RosterStudent): RosterStudent {
+    suspend fun saveRosterStudent(roster: RosterStudent, notify: Boolean = true): RosterStudent {
         val uid = requireUserId()
         val safeDocId = sanitizeId(roster.id.ifBlank { "${roster.classId}_${roster.massarNumber}" }, 120)
         val cleanClassName = clampMinMax(roster.className, "Classe SVT", 2, 100)
@@ -2492,7 +2492,9 @@ class SvtRepository(
         )
         try {
             client.postgrest.from("class_rosters").upsert(payload)
-            notifyTableChanged("class_rosters")
+            if (notify) {
+                notifyTableChanged("class_rosters")
+            }
             return payload
         } catch (e: CancellationException) {
             throw e
@@ -2500,6 +2502,10 @@ class SvtRepository(
             handleFirestoreError(e, OperationType.WRITE, "class_rosters/$safeDocId")
             throw e
         }
+    }
+
+    fun notifyRosterChanged() {
+        notifyTableChanged("class_rosters")
     }
 
     suspend fun deleteRosterStudent(rosterId: String) {

@@ -890,6 +890,8 @@ fun MainDashboardScreen(
             svtClass = targetClass,
             attempts = teacherAttempts,
             currentLanguage = currentLanguage,
+            roster = teacherRoster,
+            enrollments = teacherEnrollments,
             onDismiss = { promptErrorsQuizId = null }
         )
     }

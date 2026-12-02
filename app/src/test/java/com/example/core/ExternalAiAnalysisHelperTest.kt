@@ -56,11 +56,43 @@ class ExternalAiAnalysisHelperTest {
             )
         ),
         totalResourcesCount = 4,
-        videoCompletionRatePct = 75
+        videoCompletionRatePct = 75,
+        studentMetrics = listOf(
+            StudentAiAnalysisMetric(
+                studentName = "Salma El Amrani",
+                massarNumber = "K135792468",
+                overallPercentage = 88,
+                quizzesTakenCount = 1,
+                totalClassQuizzesCount = 1,
+                succeededQuestions = 9,
+                failedQuestions = 1,
+                totalQuestionsAnswered = 10
+            ),
+            StudentAiAnalysisMetric(
+                studentName = "Youssef Benali",
+                massarNumber = "D987654321",
+                overallPercentage = 40,
+                quizzesTakenCount = 1,
+                totalClassQuizzesCount = 1,
+                succeededQuestions = 4,
+                failedQuestions = 6,
+                totalQuestionsAnswered = 10
+            ),
+            StudentAiAnalysisMetric(
+                studentName = "Hajar Chraibi",
+                massarNumber = "J555666777",
+                overallPercentage = 0,
+                quizzesTakenCount = 0,
+                totalClassQuizzesCount = 1,
+                succeededQuestions = 0,
+                failedQuestions = 0,
+                totalQuestionsAnswered = 0
+            )
+        )
     )
 
     @Test
-    fun `buildClassAnalysisPrompt includes metrics, questions, and respects language instructions`() {
+    fun `buildClassAnalysisPrompt includes statistical study, student names, and respects language instructions`() {
         val input = sampleClassInput()
 
         val frPrompt = ExternalAiAnalysisHelper.buildClassAnalysisPrompt(input, AppLanguage.FR)
@@ -69,15 +101,26 @@ class ExternalAiAnalysisHelperTest {
         assertTrue(frPrompt.contains("42 réussies / 18 échouées"))
         assertTrue(frPrompt.contains("Où se déroule la glycolyse ?"))
         assertTrue(frPrompt.contains("Quel est le bilan net en ATP de la glycolyse ?"))
+        assertTrue(frPrompt.contains("étude statistique"))
+        assertTrue(frPrompt.contains("Médiane"))
+        assertTrue(frPrompt.contains("Écart-type"))
+        assertTrue(frPrompt.contains("Salma El Amrani"))
+        assertTrue(frPrompt.contains("Youssef Benali"))
+        assertTrue(frPrompt.contains("Hajar Chraibi"))
         assertTrue(frPrompt.contains("français"))
+        assertFalse(frPrompt.contains("Ne mentionne aucun nom"))
 
         val arPrompt = ExternalAiAnalysisHelper.buildClassAnalysisPrompt(input, AppLanguage.AR)
         assertTrue(arPrompt.contains("العربية"))
+        assertTrue(arPrompt.contains("بأسماء التلاميذ"))
         assertTrue(arPrompt.contains("2 Bac sciences physiques 3"))
+        assertTrue(arPrompt.contains("Salma El Amrani"))
 
         val enPrompt = ExternalAiAnalysisHelper.buildClassAnalysisPrompt(input, AppLanguage.EN)
         assertTrue(enPrompt.contains("in English"))
+        assertTrue(enPrompt.contains("student names"))
         assertTrue(enPrompt.contains("2 Bac sciences physiques 3"))
+        assertTrue(enPrompt.contains("Salma El Amrani"))
     }
 
     @Test
@@ -88,6 +131,7 @@ class ExternalAiAnalysisHelperTest {
         val singlePrompt = ExternalAiAnalysisHelper.buildAllClassesAnalysisPrompt(listOf(first), AppLanguage.FR)
         assertFalse(singlePrompt.contains("RÉSUMÉ GLOBAL"))
         assertTrue(singlePrompt.contains("2 Bac SP 1"))
+        assertTrue(singlePrompt.contains("Salma El Amrani"))
 
         val multiPrompt = ExternalAiAnalysisHelper.buildAllClassesAnalysisPrompt(listOf(first, second), AppLanguage.FR)
         assertTrue(multiPrompt.contains("RÉSUMÉ GLOBAL (2 classes)"))
@@ -97,10 +141,12 @@ class ExternalAiAnalysisHelperTest {
         assertTrue(multiPrompt.contains("2 Bac SP 2"))
         assertTrue(multiPrompt.contains("Moyenne QCM inter-classes : 65%"))
         assertTrue(multiPrompt.contains("84 réussies / 36 échouées"))
+        assertTrue(multiPrompt.contains("avec les noms des élèves"))
+        assertTrue(multiPrompt.contains("Salma El Amrani"))
     }
 
     @Test
-    fun `buildQuizFrequentErrorsPrompt formats error breakdown and distractor frequencies`() {
+    fun `buildQuizFrequentErrorsPrompt formats error breakdown, statistics, and student names`() {
         val quizInput = QuizErrorSummaryInput(
             quizId = "q1",
             quizTitle = "QCM Génétique humaine",
@@ -130,6 +176,22 @@ class ExternalAiAnalysisHelperTest {
                     ),
                     avgTimeSpentSeconds = 26
                 )
+            ),
+            studentResults = listOf(
+                QuizStudentStatEntry(
+                    studentName = "Nizar Berrada",
+                    percentage = 80,
+                    succeededAnswers = 4,
+                    failedAnswers = 1,
+                    durationSeconds = 95
+                ),
+                QuizStudentStatEntry(
+                    studentName = "Amina Tazi",
+                    percentage = 40,
+                    succeededAnswers = 2,
+                    failedAnswers = 3,
+                    durationSeconds = 125
+                )
             )
         )
 
@@ -137,6 +199,9 @@ class ExternalAiAnalysisHelperTest {
         assertTrue(prompt.contains("QCM Génétique humaine"))
         assertTrue(prompt.contains("Hérédité humaine"))
         assertTrue(prompt.contains("2 Bac SVT 1"))
+        assertTrue(prompt.contains("Statistiques des notes (2 élèves)"))
+        assertTrue(prompt.contains("Nizar Berrada : 80%"))
+        assertTrue(prompt.contains("Amina Tazi : 40%"))
         assertTrue(prompt.contains("Q3 (73% d'erreur : 11 fausses / 15 réponses"))
         assertTrue(prompt.contains("Des parents sains ont un enfant atteint"))
         assertTrue(prompt.contains("\"Tout individu atteint a un parent atteint\" (8x)"))

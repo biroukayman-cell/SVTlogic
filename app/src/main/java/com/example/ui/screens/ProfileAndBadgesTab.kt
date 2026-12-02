@@ -148,6 +148,7 @@ import com.example.core.ExcelParseErrorReason
 import com.example.core.ExcelParseResult
 import com.example.core.LocalAppFilePickerController
 import com.example.core.LocalHostActivity
+import com.example.core.PendingExcelPickEvent
 import com.example.core.PendingFilePickStore
 import com.example.core.TeacherAnalyticsLogic
 import com.example.core.ImportedStudentRow
@@ -275,7 +276,7 @@ fun ProfileAndBadgesTab(
     var updateToDelete by remember { mutableStateOf<AppUpdateRelease?>(null) }
     var selectedBadgeCategory by remember { mutableStateOf<BadgeCategory?>(null) }
 
-    var pendingExcelTargetClass by remember { mutableStateOf<SvtClass?>(null) }
+    var pendingExcelTargetClassId by rememberSaveable { mutableStateOf("") }
     var parsedPreviewPair by remember { mutableStateOf<Pair<SvtClass, List<ImportedStudentRow>>?>(null) }
     var manualStudentTargetClass by remember { mutableStateOf<SvtClass?>(null) }
     var expandedRosterClassIds by remember { mutableStateOf<Set<String>>(emptySet()) }
@@ -341,25 +342,25 @@ fun ProfileAndBadgesTab(
     }
 
     LaunchedEffect(excelPickEvent, teacherClasses) {
-        val ev = excelPickEvent ?: return@LaunchedEffect
-        val targetClass = pendingExcelTargetClass?.takeIf { it.id == ev.targetClassId }
-            ?: teacherClasses.firstOrNull { it.id == ev.targetClassId }
-        if (targetClass != null) {
-            when (val res = ev.result) {
-                is ExcelParseResult.Success -> {
-                    parsedPreviewPair = targetClass to res.students
+        val ev = excelPickEvent as? PendingExcelPickEvent.Ready ?: return@LaunchedEffect
+        when (val res = ev.result) {
+            is ExcelParseResult.Success -> {
+                val resolvedClassId = ev.targetClassId.ifBlank { pendingExcelTargetClassId }
+                val targetClass = teacherClasses.firstOrNull { it.id == resolvedClassId }
+                    ?: return@LaunchedEffect // Wait until teacherClasses finishes loading
+                parsedPreviewPair = targetClass to res.students
+                PendingFilePickStore.consumeExcelPickEvent(ev.id)
+            }
+            is ExcelParseResult.Error -> {
+                val errMsg = when (res.reason) {
+                    ExcelParseErrorReason.BINARY_XLS_UNSUPPORTED -> context.getString(R.string.excel_binary_xls_error)
+                    ExcelParseErrorReason.EMPTY_OR_NO_STUDENTS -> context.getString(R.string.excel_empty_error)
+                    ExcelParseErrorReason.READ_FAILED -> context.getString(R.string.excel_read_error)
                 }
-                is ExcelParseResult.Error -> {
-                    val errMsg = when (res.reason) {
-                        ExcelParseErrorReason.BINARY_XLS_UNSUPPORTED -> context.getString(R.string.excel_binary_xls_error)
-                        ExcelParseErrorReason.EMPTY_OR_NO_STUDENTS -> context.getString(R.string.excel_empty_error)
-                        ExcelParseErrorReason.READ_FAILED -> context.getString(R.string.excel_read_error)
-                    }
-                    onShowError(errMsg)
-                }
+                onShowError(errMsg)
+                PendingFilePickStore.consumeExcelPickEvent(ev.id)
             }
         }
-        PendingFilePickStore.consumeExcelPickEvent(ev.id)
     }
 
     LazyColumn(
@@ -1291,7 +1292,7 @@ fun ProfileAndBadgesTab(
                         ) {
                             OutlinedButton(
                                 onClick = {
-                                    pendingExcelTargetClass = svtClass
+                                    pendingExcelTargetClassId = svtClass.id
                                     filePickerController?.launchExcelRosterPicker(svtClass.id)
                                 },
                                 enabled = !isImportingRoster,
@@ -1793,6 +1794,22 @@ fun ProfileAndBadgesTab(
             },
             onForgotPassword = onForgotPassword,
             onDismiss = { showChangePasswordDialog = false }
+        )
+    }
+
+    if (excelPickEvent is PendingExcelPickEvent.Reading) {
+        AlertDialog(
+            onDismissRequest = {},
+            confirmButton = {},
+            text = {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    CircularProgressIndicator(modifier = Modifier.size(24.dp))
+                    Text(stringResource(id = R.string.excel_reading_progress))
+                }
+            }
         )
     }
 

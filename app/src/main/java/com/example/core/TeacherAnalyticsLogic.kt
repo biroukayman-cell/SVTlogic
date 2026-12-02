@@ -111,6 +111,17 @@ data class QuizClassPerformanceMetric(
     val failedQuestions: Int
 )
 
+data class StudentAiAnalysisMetric(
+    val studentName: String,
+    val massarNumber: String = "",
+    val overallPercentage: Int,
+    val quizzesTakenCount: Int,
+    val totalClassQuizzesCount: Int,
+    val succeededQuestions: Int,
+    val failedQuestions: Int,
+    val totalQuestionsAnswered: Int
+)
+
 data class ClassAiAnalysisInput(
     val classId: String,
     val className: String,
@@ -130,7 +141,8 @@ data class ClassAiAnalysisInput(
     val strongestQuestions: List<QuizQuestionPerformanceMetric>,
     val weakestQuestions: List<QuizQuestionPerformanceMetric>,
     val totalResourcesCount: Int,
-    val videoCompletionRatePct: Int
+    val videoCompletionRatePct: Int,
+    val studentMetrics: List<StudentAiAnalysisMetric> = emptyList()
 )
 
 data class TeacherQuizDashboardSummary(
@@ -161,6 +173,14 @@ data class QuizFrequentErrorQuestionMetric(
     val avgTimeSpentSeconds: Int
 )
 
+data class QuizStudentStatEntry(
+    val studentName: String,
+    val percentage: Int,
+    val succeededAnswers: Int,
+    val failedAnswers: Int,
+    val durationSeconds: Long
+)
+
 data class QuizErrorSummaryInput(
     val quizId: String,
     val quizTitle: String,
@@ -174,7 +194,8 @@ data class QuizErrorSummaryInput(
     val totalSucceededAnswers: Int,
     val totalFailedAnswers: Int,
     val averageDurationSeconds: Int,
-    val questionErrorMetrics: List<QuizFrequentErrorQuestionMetric>
+    val questionErrorMetrics: List<QuizFrequentErrorQuestionMetric>,
+    val studentResults: List<QuizStudentStatEntry> = emptyList()
 )
 
 object TeacherAnalyticsLogic {
@@ -668,6 +689,26 @@ object TeacherAnalyticsLogic {
             ((completedVideos.toDouble() / classTrackings.size.toDouble()) * 100.0).roundToInt().coerceIn(0, 100)
         }
 
+        val studentMetrics = studentResults
+            .sortedWith(
+                compareByDescending<StudentQcmResultSummary> { it.quizzesTakenCount > 0 }
+                    .thenByDescending { it.overallPercentage }
+                    .thenByDescending { it.succeededQuestionsCount }
+                    .thenBy { it.studentName.lowercase() }
+            )
+            .map { st ->
+                StudentAiAnalysisMetric(
+                    studentName = st.studentName,
+                    massarNumber = st.massarNumber,
+                    overallPercentage = st.overallPercentage,
+                    quizzesTakenCount = st.quizzesTakenCount,
+                    totalClassQuizzesCount = st.totalClassQuizzesCount,
+                    succeededQuestions = st.succeededQuestionsCount,
+                    failedQuestions = st.failedQuestionsCount,
+                    totalQuestionsAnswered = st.totalQuestionsAnsweredCount
+                )
+            }
+
         return ClassAiAnalysisInput(
             classId = svtClass.id,
             className = svtClass.name,
@@ -687,7 +728,8 @@ object TeacherAnalyticsLogic {
             strongestQuestions = strongestQuestions,
             weakestQuestions = weakestQuestions,
             totalResourcesCount = classResources.size,
-            videoCompletionRatePct = videoCompletionPct
+            videoCompletionRatePct = videoCompletionPct,
+            studentMetrics = studentMetrics
         )
     }
 
@@ -741,7 +783,9 @@ object TeacherAnalyticsLogic {
     fun buildQuizFrequentErrorsInput(
         quiz: Quiz,
         svtClass: SvtClass?,
-        attempts: List<QuizAttempt>
+        attempts: List<QuizAttempt>,
+        roster: List<RosterStudent> = emptyList(),
+        enrollments: List<Enrollment> = emptyList()
     ): QuizErrorSummaryInput {
         val quizAttempts = attempts.filter { it.quizId == quiz.id }
         val pcts = quizAttempts.mapNotNull { att ->
@@ -761,6 +805,37 @@ object TeacherAnalyticsLogic {
             totalOk += ok
             totalKo += ko
         }
+
+        val classRoster = roster.filter { it.classId == quiz.classId }
+        val classEnrollments = enrollments.filter { it.classId == quiz.classId }
+        val studentEntries = quizAttempts
+            .groupBy { it.studentId.ifBlank { it.studentName } }
+            .values
+            .mapNotNull { list ->
+                val bestAttempt = list.maxByOrNull { it.score / it.maxScore.coerceAtLeast(1.0) } ?: return@mapNotNull null
+                val pct = if (bestAttempt.maxScore > 0.0) {
+                    ((bestAttempt.score / bestAttempt.maxScore) * 100.0).roundToInt().coerceIn(0, 100)
+                } else 0
+                val (ok, ko) = extractAttemptQuestionCounts(bestAttempt, quiz)
+                val officialName = resolveOfficialStudentName(
+                    studentId = bestAttempt.studentId,
+                    classId = quiz.classId,
+                    fallbackName = bestAttempt.studentName,
+                    roster = classRoster,
+                    enrollments = classEnrollments
+                ).ifBlank { "Élève" }
+                QuizStudentStatEntry(
+                    studentName = officialName,
+                    percentage = pct,
+                    succeededAnswers = ok,
+                    failedAnswers = ko,
+                    durationSeconds = bestAttempt.totalDurationSeconds
+                )
+            }
+            .sortedWith(
+                compareByDescending<QuizStudentStatEntry> { it.percentage }
+                    .thenBy { it.studentName.lowercase() }
+            )
 
         val questionMetrics = quiz.questions.mapIndexed { qIdx, question ->
             val records = quizAttempts.mapNotNull { att ->
@@ -830,7 +905,8 @@ object TeacherAnalyticsLogic {
             totalSucceededAnswers = totalOk,
             totalFailedAnswers = totalKo,
             averageDurationSeconds = avgDurationSeconds,
-            questionErrorMetrics = questionMetrics
+            questionErrorMetrics = questionMetrics,
+            studentResults = studentEntries
         )
     }
 

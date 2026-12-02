@@ -44,11 +44,14 @@ sealed interface PendingResourcePickEvent {
     data class ReadFailed(val id: String) : PendingResourcePickEvent
 }
 
-data class PendingExcelPickEvent(
-    val id: String,
-    val targetClassId: String,
-    val result: ExcelParseResult
-)
+sealed interface PendingExcelPickEvent {
+    data class Reading(val id: String, val targetClassId: String) : PendingExcelPickEvent
+    data class Ready(
+        val id: String,
+        val targetClassId: String,
+        val result: ExcelParseResult
+    ) : PendingExcelPickEvent
+}
 
 object PendingFilePickStore {
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -145,13 +148,24 @@ object PendingFilePickStore {
         if (targetClassId.isBlank()) return
         val appCtx = context.applicationContext
         val requestId = UUID.randomUUID().toString()
+        _excelPickEvent.value = PendingExcelPickEvent.Reading(
+            id = requestId,
+            targetClassId = targetClassId
+        )
         ioScope.launch {
+            try {
+                appCtx.contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            } catch (_: Exception) {
+            }
             val res = try {
                 ExcelRosterParser.parseUri(appCtx, uri)
             } catch (_: Exception) {
                 ExcelParseResult.Error(ExcelParseErrorReason.READ_FAILED)
             }
-            _excelPickEvent.value = PendingExcelPickEvent(
+            _excelPickEvent.value = PendingExcelPickEvent.Ready(
                 id = requestId,
                 targetClassId = targetClassId,
                 result = res
@@ -160,7 +174,8 @@ object PendingFilePickStore {
     }
 
     fun consumeExcelPickEvent(eventId: String) {
-        if (_excelPickEvent.value?.id == eventId) {
+        val current = _excelPickEvent.value
+        if (current is PendingExcelPickEvent.Ready && current.id == eventId) {
             _excelPickEvent.value = null
         }
     }
@@ -287,16 +302,7 @@ fun rememberRootAppFilePickerController(appContext: Context): AppFilePickerContr
             onLaunchExcel = { classId ->
                 pendingExcelClassId = classId
                 runCatching {
-                    excelPickerLauncher.launch(
-                        arrayOf(
-                            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                            "application/vnd.ms-excel",
-                            "text/csv",
-                            "text/comma-separated-values",
-                            "text/plain",
-                            "*/*"
-                        )
-                    )
+                    excelPickerLauncher.launch(arrayOf("*/*"))
                 }
             }
         )
