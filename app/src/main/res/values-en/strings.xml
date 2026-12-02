@@ -37,11 +37,12 @@
     <string name="auth_sign_out">Sign out</string>
     <string name="auth_error_generic">Sign-in failed. Please verify your credentials.</string>
     <string name="auth_error_invalid_credentials">Invalid Massar ID/email or password. Check the slip given by your teacher.</string>
+    <string name="auth_error_teacher_invalid_credentials">Incorrect professional email or password. If this is your first sign-in on Supabase, use the "Create account" tab or reset your password.</string>
     <string name="auth_error_email_in_use">This professional email already has an account. Switch to Sign in.</string>
     <string name="auth_error_weak_password">Password must be at least 6 characters.</string>
     <string name="auth_error_password_mismatch">Passwords do not match.</string>
     <string name="auth_error_email_invalid">Please enter a valid professional email address.</string>
-    <string name="auth_error_email_disabled">Email/Password sign-in is not yet enabled in Firebase Console (project gen-lang-client-0300039938 → Authentication → Sign-in method → Enable Email/Password).</string>
+    <string name="auth_error_email_disabled">Email/Password sign-in or sign-ups are not yet enabled in Supabase Dashboard (Authentication → Providers → Email).</string>
     <string name="error_massar_required">Please enter a valid Massar ID (min. 4 characters).</string>
     <string name="error_birthdate_required">Please select your date of birth.</string>
 
@@ -194,6 +195,22 @@
     <string name="pdf_card_instruction">Scan this QR inside BioTerre SVT after login.</string>
     <string name="pdf_export_chooser_title">Share Student Credentials PDF</string>
     <string name="pdf_export_error">PDF generation failed: %1$s</string>
+    <string name="teacher_create_from_pdf">From PDF</string>
+    <string name="class_dialog_or_import_pdf_btn">Create from PDF (legacy DB)</string>
+    <string name="pdf_parsing_progress">Reading PDF files...</string>
+    <string name="pdf_class_preview_title">Create from PDF (%1$d class(es))</string>
+    <string name="pdf_class_preview_subtitle">Review the detected class details before creating classes and student accounts.</string>
+    <string name="pdf_class_source_file">File: %1$s</string>
+    <string name="pdf_class_detected_students">%1$d student(s) detected</string>
+    <string name="pdf_class_keep_qr_code">Keep legacy class code (%1$s)</string>
+    <string name="pdf_class_qr_recovered_badge">QR + Text</string>
+    <string name="pdf_class_password_preserved_hint">Password kept</string>
+    <string name="pdf_class_create_confirm">Create &amp; Import (%1$d)</string>
+    <string name="pdf_class_not_pdf_error">The selected file is not a valid PDF document.</string>
+    <string name="pdf_class_empty_error">No students were detected in this PDF. Use a BioTerre PDF or Massar list.</string>
+    <string name="pdf_class_read_error">Could not read the selected PDF file.</string>
+    <string name="pdf_class_create_single_success">Class \"%1$s\" created with %2$d imported student(s).</string>
+    <string name="pdf_class_create_multi_success">%1$d class(es) created with %2$d imported student(s).</string>
     <string name="qr_assigned_hint">Assigned class from your teacher: %1$s</string>
     <string name="qr_assigned_join_now">Join \"%1$s\" now</string>
 
@@ -920,4 +937,6 @@
     <string name="auth_mfa_session_expired">The 2FA code or session expired. Request a new code or sign in again.</string>
     <string name="profile_permission_denied_diagnostic">Access denied by Supabase RLS while loading your profile. Verify that supabase_schema.sql has been executed on your project and sign in again.</string>
     <string name="auth_email_not_confirmed">Email address not confirmed. Check your inbox or disable "Confirm email" in Supabase Authentication for Massar student accounts.</string>
+    <string name="supabase_schema_missing_error">Supabase database is not initialized yet or its schema cache is outdated (table not found). Run supabase_schema.sql in Supabase Dashboard → SQL Editor → New query → Run, then tap Retry.</string>
+    <string name="auth_session_expired_error">Your Supabase session has expired or is invalid. Tap Retry to refresh, or sign out and sign in again.</string>
 </resources>

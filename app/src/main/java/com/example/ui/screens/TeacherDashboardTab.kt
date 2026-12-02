@@ -114,11 +114,14 @@ import com.example.ui.components.StudentQuizAnswersReviewDialog
 import com.example.ui.components.StudentQuizReviewEntry
 import com.example.ui.components.SvtEmptyStateCard
 import com.example.ui.components.SvtHeroBannerCard
+import com.example.ui.components.rememberPdfClassImporter
+import com.example.ui.viewmodel.PdfClassCreationDraftInput
 import com.example.ui.theme.SvtCoralError
 import com.example.ui.theme.SvtEmeraldPrimary
 import com.example.ui.theme.SvtOceanSecondary
 import com.example.ui.theme.SvtSuccess
 import com.example.ui.theme.SvtWarning
+import androidx.compose.material.icons.filled.PictureAsPdf
 import java.util.Locale
 
 @Composable
@@ -142,6 +145,8 @@ fun TeacherDashboardTab(
     onUpdateEstablishment: (Establishment, name: String, city: String) -> Unit = { _, _, _ -> },
     onDeleteEstablishment: (Establishment) -> Unit = {},
     onCreateClass: (name: String, level: String, academicYear: String, establishmentId: String, establishmentName: String) -> Unit = { _, _, _, _, _ -> },
+    onCreateClassesFromPdf: (List<PdfClassCreationDraftInput>) -> Unit = {},
+    onShowError: (String) -> Unit = {},
     onUpdateClassDetails: (SvtClass, name: String, level: String, academicYear: String, establishmentId: String, establishmentName: String) -> Unit = { _, _, _, _, _, _ -> },
     onDeleteClass: (SvtClass) -> Unit = {},
     onSelectClass: (String) -> Unit = {},
@@ -246,6 +251,12 @@ fun TeacherDashboardTab(
     val unassignedClassCount = remember(teacherClasses) {
         teacherClasses.count { it.establishmentId.isBlank() }
     }
+
+    val pdfClassImporter = rememberPdfClassImporter(
+        establishments = establishments,
+        onCreateClassesFromPdf = onCreateClassesFromPdf,
+        onShowError = onShowError
+    )
 
     Column(modifier = Modifier.fillMaxSize()) {
         LazyRow(
@@ -407,6 +418,9 @@ fun TeacherDashboardTab(
                         preselectedEstIdForNewClass = estId
                         showClassDialog = true
                     },
+                    onCreateClassFromPdfClick = { estId ->
+                        pdfClassImporter.launch(estId)
+                    },
                     onEditClassClick = { cls ->
                         editingClass = cls
                         preselectedEstIdForNewClass = cls.establishmentId
@@ -490,6 +504,12 @@ fun TeacherDashboardTab(
                 editingEst = null
                 showEstDialog = true
             },
+            onRequestImportFromPdf = if (editingClass == null) {
+                {
+                    showClassDialog = false
+                    pdfClassImporter.launch(preselectedEstIdForNewClass)
+                }
+            } else null,
             onConfirm = { name, level, year, estId, estName ->
                 val target = editingClass
                 if (target == null) {
@@ -1992,6 +2012,7 @@ private fun TeacherEstablishmentsAndClassesSection(
     onEditEstablishmentClick: (Establishment) -> Unit,
     onDeleteEstablishmentClick: (Establishment) -> Unit,
     onCreateClassClick: (preselectedEstId: String) -> Unit,
+    onCreateClassFromPdfClick: (preselectedEstId: String) -> Unit,
     onEditClassClick: (SvtClass) -> Unit,
     onSelectClass: (String) -> Unit,
     onShowQr: (SvtClass) -> Unit,
@@ -2156,30 +2177,41 @@ private fun TeacherEstablishmentsAndClassesSection(
         }
 
         item {
-            Row(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(top = 4.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Text(
                     text = "${stringResource(id = R.string.teacher_classes_title)} (${filteredClasses.size})",
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold
                 )
-                Button(
-                    onClick = {
-                        val preEst = selectedEstablishmentId
-                            ?.takeUnless { it == TeacherAnalyticsLogic.UNASSIGNED_ESTABLISHMENT_FILTER }
-                            .orEmpty()
-                        onCreateClassClick(preEst)
-                    },
-                    modifier = Modifier.testTag("dashboard_new_class_button")
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text(stringResource(id = R.string.teacher_new_class))
+                    val preEst = selectedEstablishmentId
+                        ?.takeUnless { it == TeacherAnalyticsLogic.UNASSIGNED_ESTABLISHMENT_FILTER }
+                        .orEmpty()
+                    Button(
+                        onClick = { onCreateClassClick(preEst) },
+                        modifier = Modifier.testTag("dashboard_new_class_button")
+                    ) {
+                        Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(stringResource(id = R.string.teacher_new_class))
+                    }
+                    FilledTonalButton(
+                        onClick = { onCreateClassFromPdfClick(preEst) },
+                        modifier = Modifier.testTag("dashboard_create_class_from_pdf_button")
+                    ) {
+                        Icon(Icons.Filled.PictureAsPdf, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(stringResource(id = R.string.teacher_create_from_pdf))
+                    }
                 }
             }
         }

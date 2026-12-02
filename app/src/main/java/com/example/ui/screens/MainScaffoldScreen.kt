@@ -472,6 +472,14 @@ fun MainDashboardScreen(
                                 onCreateClass = { name, level, year, estId, estName ->
                                     viewModel.createClass(profile.fullName, name, level, year, estId, estName)
                                 },
+                                onCreateClassesFromPdf = { drafts ->
+                                    viewModel.createClassesFromPdfDrafts(context, profile.fullName, drafts)
+                                },
+                                onShowError = { msg ->
+                                    coroutineScope.launch {
+                                        snackbarHostState.showSnackbar(msg)
+                                    }
+                                },
                                 onUpdateClassDetails = { cls, name, level, year, estId, estName ->
                                     viewModel.updateClassDetails(context, cls, name, level, year, estId, estName)
                                 },
@@ -814,6 +822,9 @@ fun MainDashboardScreen(
                                 },
                                 onCreateClassInEstablishment = { name, level, year, estId, estName ->
                                     viewModel.createClass(profile.fullName, name, level, year, estId, estName)
+                                },
+                                onCreateClassesFromPdf = { drafts ->
+                                    viewModel.createClassesFromPdfDrafts(context, profile.fullName, drafts)
                                 },
                                 onUpdateClassDetails = { cls, name, level, year, estId, estName ->
                                     viewModel.updateClassDetails(context, cls, name, level, year, estId, estName)

@@ -1,10 +1,18 @@
 package com.example.data.repository
 
 import com.example.core.SupabaseClientProvider
+import com.example.core.isMissingSchemaTableError
 import com.example.core.isPermissionDeniedError
 import com.example.core.isQuotaExceededError
+import com.example.core.isSessionExpiredError
+import com.example.core.sanitizeSupabaseErrorMessage
 import com.example.data.model.SvtClass
 import com.example.data.model.UserProfile
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.take
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.encodeToString
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -94,6 +102,40 @@ class SvtRepositoryRuleTest {
     }
 
     @Test
+    fun errorHandlers_detectMissingSchemaAndRedactBearerTokens() {
+        val rawSupabaseError = """
+            Could not find the table 'public.users' in the schema cache
+            URL: https://example.supabase.co/rest/v1/users?id=eq.1234&select=%2A
+            Headers: [Authorization=[Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.fake.payload], apikey=[sb_publishable_123]]
+        """.trimIndent()
+        val missingTableEx = IllegalStateException(rawSupabaseError)
+        assertTrue(isMissingSchemaTableError(missingTableEx))
+        assertFalse(isPermissionDeniedError(missingTableEx))
+
+        assertTrue(isMissingSchemaTableError(RuntimeException("relation \"public.users\" does not exist")))
+        assertFalse(isMissingSchemaTableError(RuntimeException("HTTP 403 Forbidden")))
+
+        val sanitized = sanitizeSupabaseErrorMessage(rawSupabaseError)
+        assertEquals("Could not find the table 'public.users' in the schema cache", sanitized)
+        assertFalse(sanitized.contains("Bearer", ignoreCase = true))
+        assertFalse(sanitized.contains("eyJhbGci"))
+        assertFalse(sanitized.contains("Headers:", ignoreCase = true))
+        assertFalse(sanitized.contains("supabase.co"))
+
+        val inlineTokenSanitized = sanitizeSupabaseErrorMessage(
+            "Request failed with Authorization=Bearer secret.jwt.token and apikey=abc123"
+        )
+        assertFalse(inlineTokenSanitized.contains("secret.jwt.token"))
+        assertFalse(inlineTokenSanitized.contains("abc123"))
+        assertTrue(inlineTokenSanitized.contains("Bearer [REDACTED]"))
+        assertTrue(inlineTokenSanitized.contains("apikey=[REDACTED]"))
+
+        assertTrue(isSessionExpiredError(RuntimeException("JWT expired (PGRST301)")))
+        assertTrue(isSessionExpiredError(RuntimeException("HTTP 401 Unauthorized")))
+        assertFalse(isSessionExpiredError(RuntimeException("new row violates row-level security policy")))
+    }
+
+    @Test
     fun repositoryValidationHelpers_enforceSafeIdsAndResourceUrls() {
         assertTrue(SvtRepository.isValidResourceUrlForRules("https://example.supabase.co/storage/v1/object/public/course-resources/a.pdf"))
         assertFalse(SvtRepository.isValidResourceUrlForRules("file:///data/local/tmp/secret.pdf"))
@@ -109,5 +151,30 @@ class SvtRepositoryRuleTest {
         )
         assertEquals(95.0, metrics.watchedPercentage, 0.01)
         assertEquals("completed", metrics.status)
+    }
+
+    @Test
+    fun observeOnDemandFlow_emitsInitialAndRefreshedValuesWithoutFlowInvariantError() = runTest {
+        val invalidations = MutableSharedFlow<Set<String>>(extraBufferCapacity = 8)
+        var version = 0
+        val collected = mutableListOf<String>()
+
+        val job = launch {
+            SvtRepository.observeOnDemandFlow("users", invalidations) {
+                version += 1
+                "snapshot_$version"
+            }.take(3).toList(collected)
+        }
+
+        testScheduler.advanceUntilIdle()
+        invalidations.emit(setOf("classes"))
+        testScheduler.advanceUntilIdle()
+        invalidations.emit(setOf("users"))
+        testScheduler.advanceUntilIdle()
+        invalidations.emit(setOf("users"))
+        testScheduler.advanceUntilIdle()
+
+        job.join()
+        assertEquals(listOf("snapshot_1", "snapshot_2", "snapshot_3"), collected)
     }
 }

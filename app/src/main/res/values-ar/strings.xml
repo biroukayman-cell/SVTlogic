@@ -37,11 +37,12 @@
     <string name="auth_sign_out">تسجيل الخروج</string>
     <string name="auth_error_generic">تعذر تسجيل الدخول. يرجى التحقق من البيانات.</string>
     <string name="auth_error_invalid_credentials">رقم مسار/البريد أو كلمة المرور غير صحيحة. تحقق من البطاقة المسلمة من أستاذك.</string>
+    <string name="auth_error_teacher_invalid_credentials">البريد الإلكتروني المهني أو كلمة المرور غير صحيحة. إذا كانت هذه أول مرة تسجل فيها الدخول على Supabase، استعمل تبويب «إنشاء الحساب» أو أعد تعيين كلمة المرور.</string>
     <string name="auth_error_email_in_use">هذا البريد الإلكتروني مسجل مسبقاً. اختر «تسجيل الدخول».</string>
     <string name="auth_error_weak_password">يجب أن تتكون كلمة المرور من 6 أحرف على الأقل.</string>
     <string name="auth_error_password_mismatch">كلمتا المرور غير متطابقتين.</string>
     <string name="auth_error_email_invalid">يرجى إدخال بريد إلكتروني مهني صحيح.</string>
-    <string name="auth_error_email_disabled">المصادقة عبر البريد وكلمة المرور غير مفعلة بعد في Firebase Console (المشروع gen-lang-client-0300039938 → Authentication → Sign-in method).</string>
+    <string name="auth_error_email_disabled">المصادقة عبر البريد وكلمة المرور أو التسجيل غير مفعّل بعد في لوحة Supabase (Authentication → Providers → Email).</string>
     <string name="error_massar_required">يرجى إدخال رقم مسار صحيح (4 أحرف على الأقل).</string>
     <string name="error_birthdate_required">يرجى تحديد تاريخ الازدياد.</string>
 
@@ -194,6 +195,22 @@
     <string name="pdf_card_instruction">امسح رمز QR هذا داخل BioTerre SVT بعد الدخول.</string>
     <string name="pdf_export_chooser_title">مشاركة بطاقات الدخول PDF</string>
     <string name="pdf_export_error">تعذر إنشاء ملف PDF: %1$s</string>
+    <string name="teacher_create_from_pdf">من PDF</string>
+    <string name="class_dialog_or_import_pdf_btn">إنشاء قسم من PDF (القاعدة السابقة)</string>
+    <string name="pdf_parsing_progress">جاري تحليل ملفات PDF...</string>
+    <string name="pdf_class_preview_title">إنشاء من PDF (%1$d قسم)</string>
+    <string name="pdf_class_preview_subtitle">تحقق من المعلومات المستخرجة قبل إنشاء الأقسام وحسابات التلاميذ.</string>
+    <string name="pdf_class_source_file">الملف: %1$s</string>
+    <string name="pdf_class_detected_students">تم اكتشاف %1$d تلميذ(ة)</string>
+    <string name="pdf_class_keep_qr_code">الاحتفاظ برمز القسم السابق (%1$s)</string>
+    <string name="pdf_class_qr_recovered_badge">QR + نص</string>
+    <string name="pdf_class_password_preserved_hint">كلمة المرور محفوظة</string>
+    <string name="pdf_class_create_confirm">إنشاء واستيراد (%1$d)</string>
+    <string name="pdf_class_not_pdf_error">الملف المحدد ليس ملف PDF صالحاً.</string>
+    <string name="pdf_class_empty_error">لم يتم العثور على تلاميذ في ملف PDF هذا.</string>
+    <string name="pdf_class_read_error">تعذر قراءة ملف PDF المحدد.</string>
+    <string name="pdf_class_create_single_success">تم إنشاء قسم «%1$s» واستيراد %2$d تلميذ(ة).</string>
+    <string name="pdf_class_create_multi_success">تم إنشاء %1$d أقسام واستيراد %2$d تلميذ(ة).</string>
     <string name="qr_assigned_hint">القسم المخصص من أستاذك: %1$s</string>
     <string name="qr_assigned_join_now">الانضمام إلى «%1$s» الآن</string>
 
@@ -920,4 +937,6 @@
     <string name="auth_mfa_session_expired">انتهت صلاحية رمز التحقق أو جلسة 2FA. اطلب رمزاً جديداً أو أعد تسجيل الدخول.</string>
     <string name="profile_permission_denied_diagnostic">رفض خادم Supabase (RLS) الوصول إلى ملفك الشخصي. تأكد من تنفيذ ملف supabase_schema.sql وأعد تسجيل الدخول.</string>
     <string name="auth_email_not_confirmed">البريد الإلكتروني غير مؤكد. تفقد بريدك أو عطّل خيار Confirm email في Supabase Authentication لحسابات مسار.</string>
+    <string name="supabase_schema_missing_error">قاعدة بيانات Supabase غير مهيأة بعد أو ذاكرة المخطط غير محدثة (الجدول غير موجود). نفّذ ملف supabase_schema.sql داخل Supabase Dashboard → SQL Editor → New query → Run، ثم اضغط على إعادة المحاولة.</string>
+    <string name="auth_session_expired_error">انتهت صلاحية جلسة Supabase أو لم تعد صالحة. اضغط على إعادة المحاولة للتحديث أو سجل الخروج ثم أعد تسجيل الدخول.</string>
 </resources>

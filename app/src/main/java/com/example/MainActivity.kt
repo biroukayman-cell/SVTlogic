@@ -288,6 +288,10 @@ private fun AuthenticatedSvtFlow(
         }
     )
 
+    LaunchedEffect(currentUser.id) {
+        viewModel.onAuthenticatedSessionResumed()
+    }
+
     val profileState by viewModel.profileState.collectAsStateWithLifecycle()
     val studentRoster by viewModel.studentRoster.collectAsStateWithLifecycle()
     val studentEnrollment by viewModel.studentEnrollment.collectAsStateWithLifecycle()

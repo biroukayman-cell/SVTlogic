@@ -14,7 +14,8 @@ import java.util.zip.ZipInputStream
 data class ImportedStudentRow(
     val fullName: String,
     val massarNumber: String,
-    val generatedMassar: Boolean = false
+    val generatedMassar: Boolean = false,
+    val provisionalPassword: String = ""
 )
 
 sealed class ExcelParseResult {

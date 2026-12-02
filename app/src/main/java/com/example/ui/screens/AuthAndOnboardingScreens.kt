@@ -184,6 +184,7 @@ internal fun AuthRestException.isInvalidCredentialsError(): Boolean {
     val desc = "${errorDescription} ${message.orEmpty()}"
     return code == "invalidcredentials" ||
         code == "invalidgrant" ||
+        code == "usernotfound" ||
         desc.contains("Invalid login credentials", ignoreCase = true)
 }
 
@@ -191,13 +192,15 @@ internal fun AuthRestException.isUserAlreadyExistsError(): Boolean {
     val code = normalizedAuthCode()
     val desc = "${errorDescription} ${message.orEmpty()}"
     return code == "useralreadyexists" ||
+        code == "emailexists" ||
         desc.contains("already registered", ignoreCase = true) ||
         desc.contains("already exists", ignoreCase = true)
 }
 
 internal fun mapFirebaseAuthError(
     context: Context,
-    e: Exception
+    e: Exception,
+    isTeacher: Boolean = false
 ): String {
     if (e is AuthRestException) {
         val code = e.normalizedAuthCode()
@@ -211,7 +214,10 @@ internal fun mapFirebaseAuthError(
                 context.getString(R.string.auth_error_weak_password)
             }
             e.isInvalidCredentialsError() -> {
-                context.getString(R.string.auth_error_invalid_credentials)
+                context.getString(
+                    if (isTeacher) R.string.auth_error_teacher_invalid_credentials
+                    else R.string.auth_error_invalid_credentials
+                )
             }
             code == "emailnotconfirmed" ||
                 desc.contains("Email not confirmed", ignoreCase = true) -> {
@@ -368,7 +374,11 @@ fun AuthScreen(
                                     savedBiometricSummary = null
                                     errorMessage = localizedContext.getString(R.string.biometric_credentials_expired)
                                 } else {
-                                    errorMessage = mapFirebaseAuthError(localizedContext, e)
+                                    errorMessage = mapFirebaseAuthError(
+                                        localizedContext,
+                                        e,
+                                        isTeacher = cred.role.equals("teacher", ignoreCase = true)
+                                    )
                                 }
                             }
                         }
@@ -1304,7 +1314,7 @@ fun AuthScreen(
                                             } catch (e: Exception) {
                                                 isLoading = false
                                                 Log.e("Auth", "Teacher email auth failed", e)
-                                                errorMessage = mapFirebaseAuthError(localizedContext, e)
+                                                errorMessage = mapFirebaseAuthError(localizedContext, e, isTeacher = true)
                                             }
                                         }
                                     }
@@ -3305,7 +3315,7 @@ private fun TeacherForgotPasswordDialog(
                             isSending = false
                         } catch (e: Exception) {
                             isSending = false
-                            errorMsg = mapFirebaseAuthError(context, e)
+                            errorMsg = mapFirebaseAuthError(context, e, isTeacher = true)
                         }
                     }
                 },

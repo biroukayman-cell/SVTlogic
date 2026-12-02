@@ -108,6 +108,16 @@ sealed interface LabSvtSearchState {
     data class Error(val query: String, val message: String, val isOfflineOrAppCheck: Boolean = false) : LabSvtSearchState
 }
 
+data class PdfClassCreationDraftInput(
+    val name: String,
+    val level: String,
+    val academicYear: String,
+    val establishmentId: String = "",
+    val establishmentName: String = "",
+    val preferredQrToken: String = "",
+    val students: List<ImportedStudentRow>
+)
+
 @OptIn(ExperimentalCoroutinesApi::class)
 class SvtMainViewModel(
     appContext: Context,
@@ -698,15 +708,35 @@ class SvtMainViewModel(
         _sessionEnded.value = true
         _lastKnownProfile.value = null
         _lastKnownEnrollment.value = null
+        _optimisticProfile.value = null
+        _optimisticAvatarUrl.value = null
+        _optimisticEnrollment.value = null
+        _actionError.value = null
+        _statusMessage.value = null
+        _streamSyncError.value = null
         labSearchJob?.cancel()
         labSearchJob = null
+    }
+
+    fun onAuthenticatedSessionResumed() {
+        if (_sessionEnded.value) {
+            _sessionEnded.value = false
+            _actionError.value = null
+            _streamSyncError.value = null
+            _authReloadTick.value += 1
+            _profileRetryTrigger.value += 1
+            _streamRetryTrigger.value += 1
+        }
     }
 
     fun retryProfileLoad() {
         _actionError.value = null
         _streamSyncError.value = null
-        _authReloadTick.value += 1
-        _profileRetryTrigger.value += 1
+        viewModelScope.launch {
+            SupabaseClientProvider.refreshSession()
+            _authReloadTick.value += 1
+            _profileRetryTrigger.value += 1
+        }
     }
 
     fun retryAllStreams() {
@@ -1639,73 +1669,13 @@ class SvtMainViewModel(
                 _actionError.value = e.localizedMessage
                 return@launch
             }
-            var savedCount = 0
             try {
-                val existingByMassar = teacherRoster.value
-                    .filter { it.classId == svtClass.id }
-                    .associateBy { AuthSessionDraft.normalizeMassar(it.massarNumber) }
-
-                for (row in rows) {
-                    val cleanMassar = AuthSessionDraft.normalizeMassar(row.massarNumber)
-                    if (cleanMassar.length < 2 || row.fullName.trim().length < 2) continue
-
-                    val existing = existingByMassar[cleanMassar]
-                    val password = existing?.provisionalPassword?.takeIf { it.length >= 6 }
-                        ?: AuthSessionDraft.generateProvisionalPassword()
-                    val authEmail = AuthSessionDraft.massarToAuthEmail(cleanMassar)
-
-                    var studentUid = existing?.studentUid.orEmpty()
-                    if (studentUid.isBlank()) {
-                        try {
-                            val createdUser = provClient.auth.signUpWith(Email) {
-                                email = authEmail
-                                this.password = password
-                                data = buildJsonObject {
-                                    put("full_name", row.fullName.trim())
-                                }
-                            }
-                            studentUid = (createdUser?.id ?: provClient.auth.currentUserOrNull()?.id).orEmpty()
-                        } catch (authEx: AuthRestException) {
-                            val code = authEx.normalizedAuthCode()
-                            val msg = "${authEx.errorDescription} ${authEx.message.orEmpty()}"
-                            when {
-                                authEx.isUserAlreadyExistsError() -> {
-                                    val signedIn = runCatching {
-                                        provClient.auth.signInWith(Email) {
-                                            email = authEmail
-                                            this.password = password
-                                        }
-                                        provClient.auth.currentUserOrNull()
-                                    }.getOrNull()
-                                    studentUid = signedIn?.id ?: studentUid
-                                }
-                                code == "signupdisabled" ||
-                                    code == "emailproviderdisabled" ||
-                                    msg.contains("Signups not allowed", ignoreCase = true) -> {
-                                    _actionError.value = uiContext.getString(R.string.auth_error_email_disabled)
-                                    return@launch
-                                }
-                                else -> throw authEx
-                            }
-                        }
-                    }
-
-                    val rosterItem = RosterStudent(
-                        id = "${svtClass.id}_$cleanMassar",
-                        classId = svtClass.id,
-                        className = svtClass.name,
-                        teacherId = currentUserId,
-                        teacherName = svtClass.teacherName,
-                        qrToken = svtClass.qrToken,
-                        fullName = row.fullName.trim(),
-                        massarNumber = cleanMassar,
-                        provisionalPassword = password,
-                        studentUid = studentUid,
-                        qrPayload = "BIOTERRE:${svtClass.qrToken}|$cleanMassar"
-                    )
-                    repository.saveRosterStudent(rosterItem)
-                    savedCount++
-                }
+                val savedCount = provisionAndSaveRosterStudents(
+                    uiContext = uiContext,
+                    svtClass = svtClass,
+                    rows = rows,
+                    provClient = provClient
+                ) ?: return@launch
                 if (savedCount > 0) {
                     _statusMessage.value = uiContext.getString(R.string.roster_import_success, savedCount)
                 }
@@ -1723,6 +1693,158 @@ class SvtMainViewModel(
                 _isImportingRoster.value = false
             }
         }
+    }
+
+    fun createClassesFromPdfDrafts(
+        uiContext: Context,
+        teacherName: String,
+        drafts: List<PdfClassCreationDraftInput>
+    ) {
+        val validDrafts = drafts.filter { it.name.trim().length >= 2 && it.students.isNotEmpty() }
+        if (validDrafts.isEmpty()) return
+
+        viewModelScope.launch {
+            _isImportingRoster.value = true
+            val provClient = try {
+                SupabaseClientProvider.createEphemeralProvisionerClient()
+            } catch (e: Exception) {
+                _isImportingRoster.value = false
+                _actionError.value = e.localizedMessage
+                return@launch
+            }
+            var createdClassesCount = 0
+            var totalSavedStudents = 0
+            var lastCreatedClassName = ""
+            try {
+                for (draft in validDrafts) {
+                    val created = repository.createClass(
+                        teacherName = teacherName,
+                        name = draft.name,
+                        level = draft.level,
+                        academicYear = draft.academicYear,
+                        establishmentId = draft.establishmentId,
+                        establishmentName = draft.establishmentName,
+                        preferredQrToken = draft.preferredQrToken
+                    )
+                    createdClassesCount++
+                    lastCreatedClassName = created.name
+                    _selectedClassId.value = created.id
+                    if (created.establishmentId.isNotBlank()) {
+                        _selectedEstablishmentId.value = created.establishmentId
+                    }
+
+                    val savedCount = provisionAndSaveRosterStudents(
+                        uiContext = uiContext,
+                        svtClass = created,
+                        rows = draft.students,
+                        provClient = provClient
+                    ) ?: return@launch
+                    totalSavedStudents += savedCount
+                }
+
+                if (createdClassesCount == 1) {
+                    _statusMessage.value = uiContext.getString(
+                        R.string.pdf_class_create_single_success,
+                        lastCreatedClassName,
+                        totalSavedStudents
+                    )
+                } else if (createdClassesCount > 1) {
+                    _statusMessage.value = uiContext.getString(
+                        R.string.pdf_class_create_multi_success,
+                        createdClassesCount,
+                        totalSavedStudents
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _actionError.value = userFriendlyFirestoreErrorMessage(
+                    uiContext,
+                    e,
+                    uiContext.getString(R.string.pdf_class_read_error)
+                )
+            } finally {
+                runCatching { provClient.auth.signOut() }
+                runCatching { provClient.close() }
+                _isImportingRoster.value = false
+            }
+        }
+    }
+
+    private suspend fun provisionAndSaveRosterStudents(
+        uiContext: Context,
+        svtClass: SvtClass,
+        rows: List<ImportedStudentRow>,
+        provClient: io.github.jan.supabase.SupabaseClient
+    ): Int? {
+        var savedCount = 0
+        val existingByMassar = teacherRoster.value
+            .filter { it.classId == svtClass.id }
+            .associateBy { AuthSessionDraft.normalizeMassar(it.massarNumber) }
+
+        for (row in rows) {
+            val cleanMassar = AuthSessionDraft.normalizeMassar(row.massarNumber)
+            if (cleanMassar.length < 2 || row.fullName.trim().length < 2) continue
+
+            val existing = existingByMassar[cleanMassar]
+            val password = existing?.provisionalPassword?.takeIf { it.length >= 6 }
+                ?: row.provisionalPassword.trim().takeIf { it.length >= 6 }
+                ?: AuthSessionDraft.generateProvisionalPassword()
+            val authEmail = AuthSessionDraft.massarToAuthEmail(cleanMassar)
+
+            var studentUid = existing?.studentUid.orEmpty()
+            if (studentUid.isBlank()) {
+                try {
+                    val createdUser = provClient.auth.signUpWith(Email) {
+                        email = authEmail
+                        this.password = password
+                        data = buildJsonObject {
+                            put("full_name", row.fullName.trim())
+                        }
+                    }
+                    studentUid = (createdUser?.id ?: provClient.auth.currentUserOrNull()?.id).orEmpty()
+                } catch (authEx: AuthRestException) {
+                    val code = authEx.normalizedAuthCode()
+                    val msg = "${authEx.errorDescription} ${authEx.message.orEmpty()}"
+                    when {
+                        authEx.isUserAlreadyExistsError() -> {
+                            val signedIn = runCatching {
+                                provClient.auth.signInWith(Email) {
+                                    email = authEmail
+                                    this.password = password
+                                }
+                                provClient.auth.currentUserOrNull()
+                            }.getOrNull()
+                            studentUid = signedIn?.id ?: studentUid
+                        }
+                        code == "signupdisabled" ||
+                            code == "emailproviderdisabled" ||
+                            msg.contains("Signups not allowed", ignoreCase = true) -> {
+                            _actionError.value = uiContext.getString(R.string.auth_error_email_disabled)
+                            return null
+                        }
+                        else -> throw authEx
+                    }
+                }
+            }
+
+            val rosterItem = RosterStudent(
+                id = "${svtClass.id}_$cleanMassar",
+                classId = svtClass.id,
+                className = svtClass.name,
+                teacherId = currentUserId,
+                teacherName = svtClass.teacherName,
+                qrToken = svtClass.qrToken,
+                fullName = row.fullName.trim(),
+                massarNumber = cleanMassar,
+                provisionalPassword = password,
+                studentUid = studentUid,
+                qrPayload = "BIOTERRE:${svtClass.qrToken}|$cleanMassar"
+            )
+            repository.saveRosterStudent(rosterItem)
+            savedCount++
+        }
+        return savedCount
     }
 
     fun addManualRosterStudent(

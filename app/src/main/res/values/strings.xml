@@ -37,11 +37,12 @@
     <string name="auth_sign_out">Se déconnecter</string>
     <string name="auth_error_generic">Échec de la connexion. Veuillez vérifier vos identifiants.</string>
     <string name="auth_error_invalid_credentials">Numéro Massar/e-mail ou mot de passe incorrect. Vérifiez la fiche remise par votre professeur.</string>
+    <string name="auth_error_teacher_invalid_credentials">E-mail professionnel ou mot de passe incorrect. Si c\'est votre première connexion sur Supabase, utilisez l\'onglet « Créer un compte » ou réinitialisez votre mot de passe.</string>
     <string name="auth_error_email_in_use">Cet e-mail professionnel possède déjà un compte. Passez à l\'onglet « Se connecter ».</string>
     <string name="auth_error_weak_password">Le mot de passe doit contenir au moins 6 caractères.</string>
     <string name="auth_error_password_mismatch">Les mots de passe ne correspondent pas.</string>
     <string name="auth_error_email_invalid">Veuillez saisir un e-mail professionnel valide.</string>
-    <string name="auth_error_email_disabled">L\'authentification E-mail / Mot de passe n\'est pas encore activée dans Firebase Console (projet gen-lang-client-0300039938 → Authentication → Sign-in method → Activer E-mail/Mot de passe).</string>
+    <string name="auth_error_email_disabled">L\'authentification E-mail / Mot de passe ou les inscriptions ne sont pas encore activées dans Supabase Dashboard (Authentication → Providers → Email).</string>
     <string name="error_massar_required">Veuillez saisir un numéro Massar valide (min. 4 caractères).</string>
     <string name="error_birthdate_required">Veuillez sélectionner votre date de naissance.</string>
 
@@ -194,6 +195,22 @@
     <string name="pdf_card_instruction">Scannez ce QR dans BioTerre SVT après connexion.</string>
     <string name="pdf_export_chooser_title">Partager les fiches d\'accès PDF</string>
     <string name="pdf_export_error">Échec de la génération du PDF : %1$s</string>
+    <string name="teacher_create_from_pdf">Depuis PDF</string>
+    <string name="class_dialog_or_import_pdf_btn">Créer depuis PDF (ancienne base)</string>
+    <string name="pdf_parsing_progress">Analyse des fichiers PDF en cours...</string>
+    <string name="pdf_class_preview_title">Créer depuis PDF (%1$d classe(s))</string>
+    <string name="pdf_class_preview_subtitle">Vérifiez les informations extraites avant de créer les classes et les comptes élèves.</string>
+    <string name="pdf_class_source_file">Fichier : %1$s</string>
+    <string name="pdf_class_detected_students">%1$d élève(s) détecté(s)</string>
+    <string name="pdf_class_keep_qr_code">Conserver l\'ancien code classe (%1$s)</string>
+    <string name="pdf_class_qr_recovered_badge">QR + Texte</string>
+    <string name="pdf_class_password_preserved_hint">MDP conservé</string>
+    <string name="pdf_class_create_confirm">Créer et importer (%1$d)</string>
+    <string name="pdf_class_not_pdf_error">Le fichier sélectionné n\'est pas un document PDF valide.</string>
+    <string name="pdf_class_empty_error">Aucun élève détecté dans ce PDF. Utilisez un export PDF BioTerre ou une liste Massar.</string>
+    <string name="pdf_class_read_error">Impossible de lire le fichier PDF sélectionné.</string>
+    <string name="pdf_class_create_single_success">Classe « %1$s » créée avec %2$d élève(s) importé(s).</string>
+    <string name="pdf_class_create_multi_success">%1$d classe(s) créée(s) avec %2$d élève(s) importé(s).</string>
     <string name="qr_assigned_hint">Classe attribuée par votre professeur : %1$s</string>
     <string name="qr_assigned_join_now">Rejoindre « %1$s » maintenant</string>
 
@@ -920,4 +937,6 @@
     <string name="auth_mfa_session_expired">Le code ou la session 2FA a expiré. Renvoyez un nouveau code ou reconnectez-vous.</string>
     <string name="profile_permission_denied_diagnostic">Accès refusé par Supabase (RLS) lors de la lecture du profil. Vérifiez que le script supabase_schema.sql a bien été exécuté et reconnectez-vous.</string>
     <string name="auth_email_not_confirmed">Adresse e-mail non confirmée. Vérifiez votre boîte mail ou désactivez « Confirm email » dans Supabase Authentication pour les comptes élèves Massar.</string>
+    <string name="supabase_schema_missing_error">Base de données Supabase non initialisée ou cache obsolète (table introuvable). Exécutez supabase_schema.sql dans Supabase Dashboard → SQL Editor → New query → Run, puis appuyez sur Réessayer.</string>
+    <string name="auth_session_expired_error">Votre session Supabase a expiré ou n\'est plus valide. Appuyez sur Réessayer pour rafraîchir ou déconnectez-vous puis reconnectez-vous.</string>
 </resources>

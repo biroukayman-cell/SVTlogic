@@ -14,10 +14,13 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Apartment
 import androidx.compose.material.icons.filled.AutoStories
+import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.School
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -110,6 +113,7 @@ fun CreateOrEditClassDialog(
     preselectedEstablishmentId: String = "",
     onDismiss: () -> Unit,
     onRequestQuickCreateEstablishment: () -> Unit,
+    onRequestImportFromPdf: (() -> Unit)? = null,
     onConfirm: (name: String, level: String, academicYear: String, establishmentId: String, establishmentName: String) -> Unit
 ) {
     val isEdit = initialClass != null
@@ -145,6 +149,19 @@ fun CreateOrEditClassDialog(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
+                if (!isEdit && onRequestImportFromPdf != null) {
+                    FilledTonalButton(
+                        onClick = onRequestImportFromPdf,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("class_dialog_import_pdf_button")
+                    ) {
+                        Icon(Icons.Filled.PictureAsPdf, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.size(6.dp))
+                        Text(stringResource(id = R.string.class_dialog_or_import_pdf_btn))
+                    }
+                    HorizontalDivider()
+                }
                 OutlinedTextField(
                     value = className,
                     onValueChange = { className = it },

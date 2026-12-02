@@ -801,3 +801,19 @@ CREATE POLICY course_resources_teacher_delete ON storage.objects
         AND public.is_approved_teacher()
         AND (storage.foldername(name))[1] = auth.uid()::text
     );
+
+-- -----------------------------------------------------------------------------
+-- 8. DROITS D'ACCES POSTGRESQL (PRE-REQUIS AVANT RLS) & RECHARGEMENT DU CACHE
+-- -----------------------------------------------------------------------------
+
+GRANT USAGE ON SCHEMA public TO anon, authenticated, service_role;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO authenticated;
+GRANT ALL ON ALL TABLES IN SCHEMA public TO service_role;
+GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO authenticated, service_role;
+GRANT EXECUTE ON FUNCTION public.is_admin() TO authenticated;
+GRANT EXECUTE ON FUNCTION public.is_approved_teacher() TO authenticated;
+GRANT EXECUTE ON FUNCTION public.is_approved_student_in_class(text) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.is_class_owner(text) TO authenticated;
+
+NOTIFY pgrst, 'reload schema';
+

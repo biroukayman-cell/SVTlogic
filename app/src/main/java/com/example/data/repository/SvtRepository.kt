@@ -43,6 +43,7 @@ import io.github.jan.supabase.realtime.realtime
 import io.github.jan.supabase.storage.storage
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -51,6 +52,8 @@ import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.mapLatest
+import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -118,11 +121,18 @@ class SvtRepository(
                     .filterIsInstance<PostgrestRestException>()
                     .firstOrNull()
                 val statusCode = restErr?.statusCode
+                val needsSessionRefresh = statusCode == 401 ||
+                    e.message.orEmpty().contains("JWT", ignoreCase = true) ||
+                    restErr?.message.orEmpty().contains("JWT", ignoreCase = true)
                 val isTransient = statusCode == 408 || statusCode == 502 || statusCode == 503 || statusCode == 504 ||
                     e is java.io.IOException ||
+                    needsSessionRefresh ||
                     (isPermissionDeniedError(e) && attempt < 1)
                 if (isTransient && attempt < 2) {
                     attempt++
+                    if (needsSessionRefresh) {
+                        SupabaseClientProvider.refreshSession()
+                    }
                     delay(450L * attempt)
                 } else {
                     handleFirestoreError(e, op, path)
@@ -137,13 +147,11 @@ class SvtRepository(
         op: OperationType,
         path: String,
         fetcher: suspend () -> T
-    ): Flow<T> = flow {
-        emit(withTransientRetry(op, path, fetcher))
-        tableInvalidations
-            .filter { table in it }
-            .collectLatest {
-                emit(withTransientRetry(op, path, fetcher))
-            }
+    ): Flow<T> = observeOnDemandFlow(
+        table = table,
+        invalidations = tableInvalidations
+    ) {
+        withTransientRetry(op, path, fetcher)
     }
 
     private fun <T> observeRealtimeTable(
@@ -751,11 +759,23 @@ class SvtRepository(
         level: String,
         academicYear: String,
         establishmentId: String = "",
-        establishmentName: String = ""
+        establishmentName: String = "",
+        preferredQrToken: String = ""
     ): SvtClass {
         val uid = requireUserId()
         val classId = "cls_${UUID.randomUUID().toString().take(8)}"
-        val qrToken = "SVT-${UUID.randomUUID().toString().replace("-", "").take(8).uppercase(Locale.US)}"
+        val cleanPreferred = preferredQrToken.trim().take(64)
+        val canTryPreferred = cleanPreferred.length >= 4 && VALID_CLASS_CODE_ID_REGEX.matches(cleanPreferred) &&
+            runCatching {
+                client.postgrest.from("class_codes")
+                    .select { filter { eq("id", cleanPreferred) } }
+                    .decodeSingleOrNull<ClassCode>() == null
+            }.getOrDefault(false)
+        val initialQrToken = if (canTryPreferred) {
+            cleanPreferred
+        } else {
+            "SVT-${UUID.randomUUID().toString().replace("-", "").take(8).uppercase(Locale.US)}"
+        }
         val cleanTeacher = teacherName.trim().ifBlank { "Professeur" }.take(100)
         val cleanName = clampMinMax(name, "Classe SVT", 2, 100)
         val cleanYear = clampMinMax(academicYear, "2025-2026", 2, 30)
@@ -764,36 +784,63 @@ class SvtRepository(
         val cleanEstName = if (cleanEstId.isNotEmpty()) establishmentName.trim().take(120) else ""
         val now = SvtTimestamp.now()
 
-        val svtClass = SvtClass(
-            id = classId,
-            teacherId = uid,
-            teacherName = cleanTeacher,
-            name = cleanName,
-            academicYear = cleanYear,
-            level = cleanLevel,
-            qrToken = qrToken,
-            establishmentId = cleanEstId,
-            establishmentName = cleanEstName,
-            visibleLabDomains = SvtClass.DEFAULT_LAB_DOMAINS,
-            createdAt = now,
-            updatedAt = now
-        )
-        val classCode = ClassCode(
-            id = qrToken,
-            classId = classId,
-            className = cleanName,
-            academicYear = cleanYear,
-            teacherId = uid,
-            teacherName = cleanTeacher,
-            isActive = true,
-            createdAt = now
-        )
-
-        try {
+        suspend fun insertWithToken(token: String): SvtClass {
+            val svtClass = SvtClass(
+                id = classId,
+                teacherId = uid,
+                teacherName = cleanTeacher,
+                name = cleanName,
+                academicYear = cleanYear,
+                level = cleanLevel,
+                qrToken = token,
+                establishmentId = cleanEstId,
+                establishmentName = cleanEstName,
+                visibleLabDomains = SvtClass.DEFAULT_LAB_DOMAINS,
+                createdAt = now,
+                updatedAt = now
+            )
+            val classCode = ClassCode(
+                id = token,
+                classId = classId,
+                className = cleanName,
+                academicYear = cleanYear,
+                teacherId = uid,
+                teacherName = cleanTeacher,
+                isActive = true,
+                createdAt = now
+            )
             client.postgrest.from("classes").insert(svtClass)
             client.postgrest.from("class_codes").insert(classCode)
-            notifyTableChanged("classes", "class_codes")
             return svtClass
+        }
+
+        try {
+            val created = try {
+                insertWithToken(initialQrToken)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (dupEx: Exception) {
+                val msg = dupEx.message.orEmpty()
+                val isDuplicate = canTryPreferred && (
+                    msg.contains("23505") ||
+                        msg.contains("duplicate key", ignoreCase = true) ||
+                        msg.contains("unique constraint", ignoreCase = true)
+                    )
+                if (!isDuplicate) throw dupEx
+                // Clean up partial class row if class_codes conflicted, then retry with a fresh token
+                runCatching {
+                    client.postgrest.from("classes").delete {
+                        filter {
+                            eq("id", classId)
+                            eq("teacher_id", uid)
+                        }
+                    }
+                }
+                val fallbackToken = "SVT-${UUID.randomUUID().toString().replace("-", "").take(8).uppercase(Locale.US)}"
+                insertWithToken(fallbackToken)
+            }
+            notifyTableChanged("classes", "class_codes")
+            return created
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -2628,6 +2675,18 @@ class SvtRepository(
         private val VALID_CLASS_CODE_ID_REGEX = Regex("^[a-zA-Z0-9_-]{1,128}$")
 
         private val tableInvalidations = MutableSharedFlow<Set<String>>(extraBufferCapacity = 64)
+
+        @OptIn(ExperimentalCoroutinesApi::class)
+        internal fun <T> observeOnDemandFlow(
+            table: String,
+            invalidations: Flow<Set<String>>,
+            fetcher: suspend () -> T
+        ): Flow<T> = invalidations
+            .filter { table in it }
+            .onStart { emit(emptySet()) }
+            .mapLatest {
+                fetcher()
+            }
 
         internal fun sanitizeId(raw: String, maxLen: Int = 128): String {
             return raw.trim().replace(INVALID_ID_CHARS_REGEX, "_").take(maxLen)

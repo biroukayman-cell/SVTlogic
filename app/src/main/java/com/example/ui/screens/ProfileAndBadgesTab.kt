@@ -161,6 +161,8 @@ import com.example.ui.components.SetupSecurityPinDialog
 import com.example.ui.components.StudentListSortOption
 import com.example.ui.components.SvtEmptyStateCard
 import com.example.ui.components.SvtHeroBannerCard
+import com.example.ui.components.rememberPdfClassImporter
+import com.example.ui.viewmodel.PdfClassCreationDraftInput
 import com.example.data.badges.BadgeCategory
 import com.example.data.badges.BadgeEngine
 import com.example.data.badges.BadgeProgressItem
@@ -243,6 +245,7 @@ fun ProfileAndBadgesTab(
     onCreateClassInEstablishment: (name: String, level: String, academicYear: String, establishmentId: String, establishmentName: String) -> Unit = { name, level, year, _, _ ->
         onCreateClass(name, level, year)
     },
+    onCreateClassesFromPdf: (List<PdfClassCreationDraftInput>) -> Unit = {},
     onUpdateClassDetails: (SvtClass, name: String, level: String, academicYear: String, establishmentId: String, establishmentName: String) -> Unit = { _, _, _, _, _, _ -> },
     selectedTeacherSection: Int = 0,
     onSelectTeacherSection: (Int) -> Unit = {},
@@ -350,6 +353,12 @@ fun ProfileAndBadgesTab(
             }
         }
     }
+
+    val pdfClassImporter = rememberPdfClassImporter(
+        establishments = establishments,
+        onCreateClassesFromPdf = onCreateClassesFromPdf,
+        onShowError = onShowError
+    )
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -1063,28 +1072,47 @@ fun ProfileAndBadgesTab(
             }
 
             item {
-                Row(
+                Column(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Text(
                         text = "${stringResource(id = R.string.teacher_classes_title)} (${filteredTeacherClasses.size})",
                         style = MaterialTheme.typography.titleLarge
                     )
-                    Button(
-                        onClick = {
-                            editingClass = null
-                            preselectedEstIdForNewClass = selectedEstablishmentId
-                                ?.takeUnless { it == TeacherAnalyticsLogic.UNASSIGNED_ESTABLISHMENT_FILTER }
-                                .orEmpty()
-                            showNewClassDialog = true
-                        },
-                        modifier = Modifier.testTag("new_class_button")
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Icon(Icons.Filled.Add, contentDescription = null)
-                        Spacer(Modifier.width(6.dp))
-                        Text(stringResource(id = R.string.teacher_new_class))
+                        Button(
+                            onClick = {
+                                editingClass = null
+                                preselectedEstIdForNewClass = selectedEstablishmentId
+                                    ?.takeUnless { it == TeacherAnalyticsLogic.UNASSIGNED_ESTABLISHMENT_FILTER }
+                                    .orEmpty()
+                                showNewClassDialog = true
+                            },
+                            modifier = Modifier.testTag("new_class_button")
+                        ) {
+                            Icon(Icons.Filled.Add, contentDescription = null)
+                            Spacer(Modifier.width(6.dp))
+                            Text(stringResource(id = R.string.teacher_new_class))
+                        }
+                        FilledTonalButton(
+                            onClick = {
+                                val preEst = selectedEstablishmentId
+                                    ?.takeUnless { it == TeacherAnalyticsLogic.UNASSIGNED_ESTABLISHMENT_FILTER }
+                                    .orEmpty()
+                                pdfClassImporter.launch(preEst)
+                            },
+                            enabled = !isImportingRoster,
+                            modifier = Modifier.testTag("create_class_from_pdf_button")
+                        ) {
+                            Icon(Icons.Filled.PictureAsPdf, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(stringResource(id = R.string.teacher_create_from_pdf))
+                        }
                     }
                 }
             }
@@ -1809,6 +1837,12 @@ fun ProfileAndBadgesTab(
                 editingEst = null
                 showEstDialog = true
             },
+            onRequestImportFromPdf = if (editingClass == null) {
+                {
+                    showNewClassDialog = false
+                    pdfClassImporter.launch(preselectedEstIdForNewClass)
+                }
+            } else null,
             onConfirm = { name, level, year, estId, estName ->
                 val target = editingClass
                 if (target == null) {
