@@ -124,12 +124,15 @@ import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
+import coil.request.CachePolicy
+import coil.request.ImageRequest
 import com.example.R
 import com.example.core.DocxTextExtractor
 import com.example.core.LocalAppFilePickerController
 import com.example.core.PendingFilePickStore
 import com.example.core.PendingResourcePickEvent
 import com.example.core.TeacherAnalyticsLogic
+import com.example.core.VideoPlayerCache
 import com.example.data.model.CourseResource
 import com.example.data.model.Enrollment
 import com.example.data.model.RosterStudent
@@ -1134,14 +1137,17 @@ private fun VideoPlayerTrackingDialog(
     val context = LocalContext.current
     var playbackError by remember(playbackUri) { mutableStateOf(false) }
     val player = remember(playbackUri) {
-        ExoPlayer.Builder(context).build().apply {
-            setMediaItem(MediaItem.fromUri(Uri.parse(playbackUri)))
-            prepare()
-            if (initialPositionMs > 0L) {
-                seekTo(initialPositionMs)
+        ExoPlayer.Builder(context)
+            .setMediaSourceFactory(VideoPlayerCache.buildMediaSourceFactory(context))
+            .build()
+            .apply {
+                setMediaItem(MediaItem.fromUri(Uri.parse(playbackUri)))
+                prepare()
+                if (initialPositionMs > 0L) {
+                    seekTo(initialPositionMs)
+                }
+                playWhenReady = initialPlayWhenReady
             }
-            playWhenReady = initialPlayWhenReady
-        }
     }
 
     var lastDispatchedPosSec by remember(playbackUri) { mutableStateOf(0L) }
@@ -1163,7 +1169,7 @@ private fun VideoPlayerTrackingDialog(
         } else if (forceCheckpoint) {
             posSec > lastDispatchedPosSec || pctDelta >= 1.0
         } else {
-            posDelta >= 15L || pctDelta >= 5.0 || (lastDispatchedPosSec == 0L && posSec >= 5L)
+            posDelta >= 30L || pctDelta >= 15.0 || (lastDispatchedPosSec == 0L && posSec >= 10L)
         }
         if (shouldSync) {
             lastDispatchedPosSec = maxOf(lastDispatchedPosSec, posSec)
@@ -1210,7 +1216,7 @@ private fun VideoPlayerTrackingDialog(
 
     LaunchedEffect(player) {
         while (true) {
-            delay(5000L)
+            delay(15000L)
             if (player.isPlaying) {
                 dispatchPlayerProgress(forceEnded = false, forceCheckpoint = false)
             }
@@ -1639,8 +1645,16 @@ private fun ImageViewerDialog(
                         },
                     contentAlignment = Alignment.Center
                 ) {
+                    val context = LocalContext.current
+                    val imageRequest = remember(imgUri, context) {
+                        ImageRequest.Builder(context)
+                            .data(imgUri)
+                            .diskCachePolicy(CachePolicy.ENABLED)
+                            .memoryCachePolicy(CachePolicy.ENABLED)
+                            .build()
+                    }
                     AsyncImage(
-                        model = imgUri,
+                        model = imageRequest,
                         contentDescription = resource.title,
                         contentScale = ContentScale.Fit,
                         modifier = Modifier

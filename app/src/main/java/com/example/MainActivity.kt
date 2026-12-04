@@ -339,7 +339,7 @@ private fun AuthenticatedSvtFlow(
                 }
                 SvtMainViewModel(
                     appContext = app,
-                    repository = SvtRepository(),
+                    repository = SvtRepository(app),
                     aiRepository = SvtAiRepository(),
                     offlineStorage = OfflineStorageManager(app, currentUser.id),
                     connectivityObserver = NetworkConnectivityObserver(app),

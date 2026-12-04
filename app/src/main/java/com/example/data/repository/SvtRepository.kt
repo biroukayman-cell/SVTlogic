@@ -6,7 +6,11 @@ import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
 import com.example.core.AppUpdateUrlHelper
 import com.example.core.AuthSessionDraft
+import com.example.core.CacheTtlPolicy
+import com.example.core.DeltaSyncPlanner
 import com.example.core.OperationType
+import com.example.core.QuotaBackoffGuard
+import com.example.core.RowVersionHeader
 import com.example.core.SupabaseClientProvider
 import com.example.core.SvtBackgroundNotificationWorker
 import com.example.core.handleFirestoreError
@@ -32,10 +36,15 @@ import com.example.data.model.SvtClass
 import com.example.data.model.SvtTimestamp
 import com.example.data.model.UserProfile
 import com.example.data.model.VideoTracking
+import com.example.data.offline.CachedSnapshot
+import com.example.data.offline.LocalSyncCacheStore
 import com.example.data.offline.OfflineStorageManager
 import io.github.jan.supabase.SupabaseClient
 import io.github.jan.supabase.postgrest.exception.PostgrestRestException
 import io.github.jan.supabase.postgrest.postgrest
+import io.github.jan.supabase.postgrest.query.Columns
+import io.github.jan.supabase.postgrest.query.Order
+import io.github.jan.supabase.postgrest.query.filter.FilterOperator
 import io.github.jan.supabase.realtime.PostgresAction
 import io.github.jan.supabase.realtime.channel
 import io.github.jan.supabase.realtime.postgresChangeFlow
@@ -52,6 +61,7 @@ import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.mapLatest
 import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.launch
@@ -62,13 +72,13 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.put
 import java.io.ByteArrayOutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 class ResourceUploadTooLargeException(
     val sizeBytes: Long,
@@ -81,14 +91,18 @@ class ResourceReadException(
 ) : IllegalStateException(message, cause)
 
 class SvtRepository(
-    private val clientProvider: () -> SupabaseClient = { SupabaseClientProvider.client }
+    private val clientProvider: () -> SupabaseClient = { SupabaseClientProvider.client },
+    context: Context? = null
 ) {
     private val client: SupabaseClient
         get() = clientProvider()
 
+    private val cacheStore: LocalSyncCacheStore? =
+        context?.let { LocalSyncCacheStore(it.applicationContext) }
+
     private val videoTrackingMutex = Mutex()
 
-    constructor(context: Context) : this({ SupabaseClientProvider.client })
+    constructor(context: Context) : this({ SupabaseClientProvider.client }, context)
 
     private fun requireUserId(): String {
         return SupabaseClientProvider.currentUserIdOrNull()
@@ -97,8 +111,23 @@ class SvtRepository(
 
     private fun notifyTableChanged(vararg tables: String) {
         if (tables.isNotEmpty()) {
+            val now = System.currentTimeMillis()
+            tables.forEach { tbl ->
+                tableInvalidationTimes[tbl] = now
+            }
             tableInvalidations.tryEmit(tables.toSet())
         }
+    }
+
+    fun forceRefreshTables(vararg tables: String) {
+        if (tables.isEmpty()) return
+        quotaBackoffGuard.reset()
+        val now = System.currentTimeMillis()
+        tables.forEach { tbl ->
+            forceRefreshTimes[tbl] = now
+            tableInvalidationTimes[tbl] = now
+        }
+        tableInvalidations.tryEmit(tables.toSet())
     }
 
     private suspend fun <T> withTransientRetry(
@@ -109,11 +138,14 @@ class SvtRepository(
         var attempt = 0
         while (true) {
             try {
-                return block()
+                val res = block()
+                quotaBackoffGuard.reset()
+                return res
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 if (isQuotaExceededError(e)) {
+                    quotaBackoffGuard.tripCooldown()
                     handleFirestoreError(e, op, path)
                     throw e
                 }
@@ -154,51 +186,303 @@ class SvtRepository(
         withTransientRetry(op, path, fetcher)
     }
 
-    private fun <T> observeRealtimeTable(
+    private inline fun <reified T> observeCachedDeltaList(
         table: String,
-        channelKey: String,
+        cacheKey: String,
+        ttlMs: Long,
         op: OperationType,
         path: String,
-        fetcher: suspend () -> T
-    ): Flow<T> = channelFlow {
-        send(withTransientRetry(op, path, fetcher))
+        crossinline idSelector: (T) -> String,
+        crossinline versionSelector: (T) -> String,
+        crossinline headerFetcher: suspend () -> List<RowVersionHeader>,
+        crossinline fullAllFetcher: suspend () -> List<T>,
+        crossinline fullByIdsFetcher: suspend (List<String>) -> List<T>,
+        crossinline sorter: (List<T>) -> List<T>,
+        realtimeChannelKey: String? = null,
+        realtimeFilter: Pair<String, String>? = null,
+        realtimeActiveFlow: Flow<Boolean>? = null
+    ): Flow<List<T>> = observeCachedDeltaListImpl(
+        table = table,
+        cacheKey = cacheKey,
+        ttlMs = ttlMs,
+        op = op,
+        path = path,
+        readCache = { cacheStore?.read<List<T>>(cacheKey) },
+        writeCache = { items -> cacheStore?.write(cacheKey, items) },
+        touchCache = { cacheStore?.touchSyncedAtMs(cacheKey) },
+        idSelector = { idSelector(it) },
+        versionSelector = { versionSelector(it) },
+        headerFetcher = { headerFetcher() },
+        fullAllFetcher = { fullAllFetcher() },
+        fullByIdsFetcher = { ids -> fullByIdsFetcher(ids) },
+        sorter = { sorter(it) },
+        realtimeChannelKey = realtimeChannelKey,
+        realtimeFilter = realtimeFilter,
+        realtimeActiveFlow = realtimeActiveFlow
+    )
+
+    private fun <T> observeCachedDeltaListImpl(
+        table: String,
+        cacheKey: String,
+        ttlMs: Long,
+        op: OperationType,
+        path: String,
+        readCache: () -> CachedSnapshot<List<T>>?,
+        writeCache: (List<T>) -> Unit,
+        touchCache: () -> Unit,
+        idSelector: (T) -> String,
+        versionSelector: (T) -> String,
+        headerFetcher: suspend () -> List<RowVersionHeader>,
+        fullAllFetcher: suspend () -> List<T>,
+        fullByIdsFetcher: suspend (List<String>) -> List<T>,
+        sorter: (List<T>) -> List<T>,
+        realtimeChannelKey: String? = null,
+        realtimeFilter: Pair<String, String>? = null,
+        realtimeActiveFlow: Flow<Boolean>? = null
+    ): Flow<List<T>> = channelFlow {
+        var currentSnap = readCache()
+        if (currentSnap != null) {
+            send(currentSnap!!.data)
+        }
+
+        val syncMutex = Mutex()
+        suspend fun syncIfNeeded(forceFromRealtime: Boolean, forceFromLocalInvalidation: Boolean) {
+            syncMutex.withLock {
+                val now = System.currentTimeMillis()
+                val lastSynced = currentSnap?.syncedAtMs ?: 0L
+                val invalidatedAt = tableInvalidationTimes[table] ?: 0L
+                val manualForceAt = forceRefreshTimes[table] ?: 0L
+                val isManualForce = manualForceAt > lastSynced
+                val isInvalidated = forceFromLocalInvalidation || invalidatedAt > lastSynced
+                val effectiveTtl = if (forceFromRealtime) 0L else ttlMs
+
+                if (!forceFromRealtime && !isManualForce && !isInvalidated &&
+                    CacheTtlPolicy.isFresh(lastSynced, now, effectiveTtl, invalidatedAt)
+                ) {
+                    return
+                }
+                if (!isManualForce && !isInvalidated && quotaBackoffGuard.isBlocked(now)) {
+                    if (currentSnap == null) {
+                        send(emptyList())
+                    }
+                    return
+                }
+
+                try {
+                    val existingItems = currentSnap?.data.orEmpty()
+                    val syncedAt = System.currentTimeMillis()
+                    if (existingItems.isEmpty()) {
+                        val fetched = withTransientRetry(op, path) { sorter(fullAllFetcher()) }
+                        writeCache(fetched)
+                        currentSnap = CachedSnapshot(fetched, syncedAt)
+                        send(fetched)
+                    } else {
+                        val headers = withTransientRetry(op, "$path/headers") { headerFetcher() }
+                        val cachedVersions = existingItems.associate { idSelector(it) to versionSelector(it) }
+                        val plan = DeltaSyncPlanner.plan(cachedVersions, headers)
+                        if (!plan.hasRemoteChanges) {
+                            touchCache()
+                            currentSnap = currentSnap?.copy(syncedAtMs = syncedAt)
+                        } else {
+                            val fetchedChanged = if (plan.idsToFetch.isEmpty()) {
+                                emptyList()
+                            } else {
+                                withTransientRetry(op, path) {
+                                    plan.idsToFetch.chunked(80).flatMap { chunk -> fullByIdsFetcher(chunk) }
+                                }
+                            }
+                            val merged = sorter(
+                                DeltaSyncPlanner.mergeDelta(
+                                    cachedItems = existingItems,
+                                    fetchedItems = fetchedChanged,
+                                    deletedIds = plan.deletedIds,
+                                    idSelector = idSelector
+                                )
+                            )
+                            writeCache(merged)
+                            currentSnap = CachedSnapshot(merged, syncedAt)
+                            send(merged)
+                        }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    if (currentSnap == null) {
+                        throw e
+                    }
+                    if (isQuotaExceededError(e)) {
+                        quotaBackoffGuard.tripCooldown()
+                    }
+                }
+            }
+        }
 
         val localJob = launch {
             tableInvalidations
                 .filter { table in it }
                 .collectLatest {
-                    val refreshed = runCatching { withTransientRetry(op, path, fetcher) }.getOrNull()
-                    if (refreshed != null) {
-                        send(refreshed)
+                    runCatching {
+                        syncIfNeeded(forceFromRealtime = false, forceFromLocalInvalidation = true)
                     }
                 }
         }
 
-        val channel = client.realtime.channel("svt_${table}_$channelKey")
-        val changesFlow = channel.postgresChangeFlow<PostgresAction>(schema = "public") {
-            this.table = table
-        }
-        val realtimeJob = launch {
-            runCatching {
-                channel.subscribe()
-                changesFlow.collect {
-                    val refreshed = runCatching { withTransientRetry(op, path, fetcher) }.getOrNull()
-                    if (refreshed != null) {
-                        send(refreshed)
+        val realtimeCoordinatorJob = if (realtimeChannelKey != null && realtimeFilter != null) {
+            launch {
+                val activeFlow = realtimeActiveFlow ?: flowOf(true)
+                activeFlow.collectLatest { active ->
+                    if (!active) return@collectLatest
+                    val channel = client.realtime.channel("svt_${table}_$realtimeChannelKey")
+                    val changesFlow = channel.postgresChangeFlow<PostgresAction>(schema = "public") {
+                        this.table = table
+                        filter(realtimeFilter.first, FilterOperator.EQ, realtimeFilter.second)
+                    }
+                    try {
+                        syncIfNeeded(forceFromRealtime = false, forceFromLocalInvalidation = false)
+                        channel.subscribe()
+                        changesFlow.collectLatest {
+                            delay(REALTIME_DEBOUNCE_MS)
+                            runCatching {
+                                syncIfNeeded(forceFromRealtime = true, forceFromLocalInvalidation = false)
+                            }
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        // Fall back silently to disk cache / manual refresh
+                    } finally {
+                        withContext(NonCancellable) {
+                            runCatching { channel.unsubscribe() }
+                            runCatching { client.realtime.removeChannel(channel) }
+                        }
                     }
                 }
             }
+        } else {
+            null
         }
+
+        syncIfNeeded(forceFromRealtime = false, forceFromLocalInvalidation = false)
 
         try {
             kotlinx.coroutines.awaitCancellation()
         } finally {
             localJob.cancel()
-            realtimeJob.cancel()
-            withContext(NonCancellable) {
-                runCatching { channel.unsubscribe() }
-                runCatching { client.realtime.removeChannel(channel) }
+            realtimeCoordinatorJob?.cancel()
+        }
+    }
+
+    private inline fun <reified T> observeCachedSingleItem(
+        table: String,
+        cacheKey: String,
+        noinline ttlSelector: (T?) -> Long,
+        op: OperationType,
+        path: String,
+        crossinline versionSelector: (T) -> String,
+        crossinline headerFetcher: suspend () -> RowVersionHeader?,
+        crossinline fullFetcher: suspend () -> T?
+    ): Flow<T?> = observeCachedSingleItemImpl(
+        table = table,
+        ttlSelector = ttlSelector,
+        op = op,
+        path = path,
+        readCache = { cacheStore?.read<T>(cacheKey) },
+        writeCache = { item -> if (item != null) cacheStore?.write(cacheKey, item) },
+        touchCache = { cacheStore?.touchSyncedAtMs(cacheKey) },
+        invalidateCache = { cacheStore?.invalidate(cacheKey) },
+        versionSelector = { versionSelector(it) },
+        headerFetcher = { headerFetcher() },
+        fullFetcher = { fullFetcher() }
+    )
+
+    private fun <T> observeCachedSingleItemImpl(
+        table: String,
+        ttlSelector: (T?) -> Long,
+        op: OperationType,
+        path: String,
+        readCache: () -> CachedSnapshot<T>?,
+        writeCache: (T?) -> Unit,
+        touchCache: () -> Unit,
+        invalidateCache: () -> Unit,
+        versionSelector: (T) -> String,
+        headerFetcher: suspend () -> RowVersionHeader?,
+        fullFetcher: suspend () -> T?
+    ): Flow<T?> = channelFlow {
+        var currentSnap = readCache()
+        if (currentSnap != null) {
+            send(currentSnap!!.data)
+        }
+        val syncMutex = Mutex()
+        suspend fun syncIfNeeded(forceFromLocalInvalidation: Boolean) {
+            syncMutex.withLock {
+                val now = System.currentTimeMillis()
+                val cachedItem = currentSnap?.data
+                val lastSynced = currentSnap?.syncedAtMs ?: 0L
+                val invalidatedAt = tableInvalidationTimes[table] ?: 0L
+                val manualForceAt = forceRefreshTimes[table] ?: 0L
+                val isManualForce = manualForceAt > lastSynced
+                val isInvalidated = forceFromLocalInvalidation || invalidatedAt > lastSynced
+                val effectiveTtl = ttlSelector(cachedItem)
+
+                if (!isManualForce && !isInvalidated &&
+                    CacheTtlPolicy.isFresh(lastSynced, now, effectiveTtl, invalidatedAt)
+                ) {
+                    return
+                }
+                if (!isManualForce && !isInvalidated && quotaBackoffGuard.isBlocked(now)) {
+                    if (currentSnap == null) {
+                        send(null)
+                    }
+                    return
+                }
+
+                try {
+                    val syncedAt = System.currentTimeMillis()
+                    if (cachedItem != null) {
+                        val header = withTransientRetry(op, "$path/header") { headerFetcher() }
+                        val cachedToken = versionSelector(cachedItem)
+                        if (header != null && cachedToken.isNotEmpty() && header.versionToken() == cachedToken) {
+                            touchCache()
+                            currentSnap = currentSnap?.copy(syncedAtMs = syncedAt)
+                            return
+                        }
+                    }
+                    val remote = withTransientRetry(op, path) { fullFetcher() }
+                    if (remote != null) {
+                        writeCache(remote)
+                        currentSnap = CachedSnapshot(remote, syncedAt)
+                    } else {
+                        invalidateCache()
+                        currentSnap = null
+                    }
+                    send(remote)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    if (currentSnap == null) {
+                        throw e
+                    }
+                    if (isQuotaExceededError(e)) {
+                        quotaBackoffGuard.tripCooldown()
+                    }
+                }
             }
+        }
+
+        val localJob = launch {
+            tableInvalidations
+                .filter { table in it }
+                .collectLatest {
+                    runCatching { syncIfNeeded(forceFromLocalInvalidation = true) }
+                }
+        }
+
+        syncIfNeeded(forceFromLocalInvalidation = false)
+
+        try {
+            kotlinx.coroutines.awaitCancellation()
+        } finally {
+            localJob.cancel()
         }
     }
 
@@ -211,17 +495,39 @@ class SvtRepository(
     // ---------------------------------------------------------
     // 1. User Profile & Streak
     // ---------------------------------------------------------
-    fun observeUserProfile(userId: String): Flow<UserProfile?> = observeOnDemandTable(
+    fun observeUserProfile(userId: String): Flow<UserProfile?> = observeCachedSingleItem(
         table = "users",
-        op = OperationType.GET,
-        path = "users/$userId"
-    ) {
-        client.postgrest.from("users")
-            .select {
-                filter { eq("id", userId) }
+        cacheKey = "user_profile_$userId",
+        ttlSelector = { cached ->
+            if (cached == null || (cached.role == "teacher" && cached.teacherStatus != "approved")) {
+                CacheTtlPolicy.TTL_PENDING_STATE_MS
+            } else {
+                CacheTtlPolicy.TTL_STUDENT_USER_DATA_MS
             }
-            .decodeSingleOrNull<UserProfile>()
-    }
+        },
+        op = OperationType.GET,
+        path = "users/$userId",
+        versionSelector = { RowVersionHeader.buildItemToken(updatedAt = it.updatedAt) },
+        headerFetcher = {
+            client.postgrest.from("users")
+                .select(Columns.list("id", "updated_at")) {
+                    filter { eq("id", userId) }
+                    limit(1)
+                }
+                .decodeList<RowVersionHeader>()
+                .firstOrNull()
+        },
+        fullFetcher = {
+            client.postgrest.from("users")
+                .select {
+                    filter { eq("id", userId) }
+                }
+                .decodeSingleOrNull<UserProfile>()
+                ?.also { prof ->
+                    cacheStore?.saveCachedUserRoleStatus(userId, prof.role, prof.teacherStatus)
+                }
+        }
+    )
 
     suspend fun createUserProfile(
         fullName: String,
@@ -475,23 +781,47 @@ class SvtRepository(
         }
     }
 
-    fun observeAllTeachers(): Flow<List<UserProfile>> = observeOnDemandTable(
+    fun observeAllTeachers(): Flow<List<UserProfile>> = observeCachedDeltaList(
         table = "users",
+        cacheKey = "admin_teachers_list",
+        ttlMs = CacheTtlPolicy.TTL_TEACHER_DATA_MS,
         op = OperationType.LIST,
-        path = "users"
-    ) {
-        client.postgrest.from("users")
-            .select {
-                filter { eq("role", "teacher") }
-            }
-            .decodeList<UserProfile>()
-            .sortedWith(
+        path = "users",
+        idSelector = { it.id },
+        versionSelector = { RowVersionHeader.buildItemToken(updatedAt = it.updatedAt) },
+        headerFetcher = {
+            client.postgrest.from("users")
+                .select(Columns.list("id", "updated_at")) {
+                    filter { eq("role", "teacher") }
+                }
+                .decodeList<RowVersionHeader>()
+        },
+        fullAllFetcher = {
+            client.postgrest.from("users")
+                .select(TEACHER_SUMMARY_COLUMNS) {
+                    filter { eq("role", "teacher") }
+                }
+                .decodeList<UserProfile>()
+        },
+        fullByIdsFetcher = { ids ->
+            client.postgrest.from("users")
+                .select(TEACHER_SUMMARY_COLUMNS) {
+                    filter {
+                        eq("role", "teacher")
+                        isIn("id", ids)
+                    }
+                }
+                .decodeList<UserProfile>()
+        },
+        sorter = { list ->
+            list.sortedWith(
                 compareBy<UserProfile>(
                     { when (it.teacherStatus) { "pending" -> 0; "rejected" -> 1; else -> 2 } },
                     { -(it.createdAt?.seconds ?: 0L) }
                 )
             )
-    }
+        }
+    )
 
     suspend fun updateTeacherApprovalStatus(teacherUserId: String, status: String) {
         requireUserId()
@@ -609,46 +939,106 @@ class SvtRepository(
     // ---------------------------------------------------------
     // 2. Classes & QR Codes (Teacher + Student Lookup)
     // ---------------------------------------------------------
-    fun observeTeacherClasses(teacherId: String): Flow<List<SvtClass>> = observeOnDemandTable(
+    fun observeTeacherClasses(teacherId: String): Flow<List<SvtClass>> = observeCachedDeltaList(
         table = "classes",
+        cacheKey = "tch_classes_$teacherId",
+        ttlMs = CacheTtlPolicy.TTL_TEACHER_DATA_MS,
         op = OperationType.LIST,
-        path = "classes"
-    ) {
-        client.postgrest.from("classes")
-            .select {
-                filter { eq("teacher_id", teacherId) }
-            }
-            .decodeList<SvtClass>()
-            .sortedByDescending { it.createdAt ?: SvtTimestamp(0L, 0) }
-    }
+        path = "classes",
+        idSelector = { it.id },
+        versionSelector = { RowVersionHeader.buildItemToken(updatedAt = it.updatedAt) },
+        headerFetcher = {
+            client.postgrest.from("classes")
+                .select(Columns.list("id", "updated_at")) {
+                    filter { eq("teacher_id", teacherId) }
+                }
+                .decodeList<RowVersionHeader>()
+        },
+        fullAllFetcher = {
+            client.postgrest.from("classes")
+                .select {
+                    filter { eq("teacher_id", teacherId) }
+                }
+                .decodeList<SvtClass>()
+        },
+        fullByIdsFetcher = { ids ->
+            client.postgrest.from("classes")
+                .select {
+                    filter {
+                        eq("teacher_id", teacherId)
+                        isIn("id", ids)
+                    }
+                }
+                .decodeList<SvtClass>()
+        },
+        sorter = { list -> list.sortedByDescending { it.createdAt ?: SvtTimestamp(0L, 0) } }
+    )
 
-    fun observeClassById(classId: String): Flow<SvtClass?> = observeOnDemandTable(
+    fun observeClassById(classId: String): Flow<SvtClass?> = observeCachedSingleItem(
         table = "classes",
+        cacheKey = "stu_class_$classId",
+        ttlSelector = { cached ->
+            if (cached == null) CacheTtlPolicy.TTL_PENDING_STATE_MS
+            else CacheTtlPolicy.TTL_STUDENT_STATIC_CATALOG_MS
+        },
         op = OperationType.GET,
-        path = "classes/$classId"
-    ) {
-        client.postgrest.from("classes")
-            .select {
-                filter { eq("id", classId) }
-            }
-            .decodeSingleOrNull<SvtClass>()
-    }
+        path = "classes/$classId",
+        versionSelector = { RowVersionHeader.buildItemToken(updatedAt = it.updatedAt) },
+        headerFetcher = {
+            client.postgrest.from("classes")
+                .select(Columns.list("id", "updated_at")) {
+                    filter { eq("id", classId) }
+                    limit(1)
+                }
+                .decodeList<RowVersionHeader>()
+                .firstOrNull()
+        },
+        fullFetcher = {
+            client.postgrest.from("classes")
+                .select {
+                    filter { eq("id", classId) }
+                }
+                .decodeSingleOrNull<SvtClass>()
+        }
+    )
 
     // ---------------------------------------------------------
     // 1b. Establishments (Teacher Schools / Centers)
     // ---------------------------------------------------------
-    fun observeTeacherEstablishments(teacherId: String): Flow<List<Establishment>> = observeOnDemandTable(
+    fun observeTeacherEstablishments(teacherId: String): Flow<List<Establishment>> = observeCachedDeltaList(
         table = "establishments",
+        cacheKey = "tch_establishments_$teacherId",
+        ttlMs = CacheTtlPolicy.TTL_TEACHER_DATA_MS,
         op = OperationType.LIST,
-        path = "establishments"
-    ) {
-        client.postgrest.from("establishments")
-            .select {
-                filter { eq("teacher_id", teacherId) }
-            }
-            .decodeList<Establishment>()
-            .sortedBy { it.name.lowercase(Locale.getDefault()) }
-    }
+        path = "establishments",
+        idSelector = { it.id },
+        versionSelector = { RowVersionHeader.buildItemToken(updatedAt = it.updatedAt) },
+        headerFetcher = {
+            client.postgrest.from("establishments")
+                .select(Columns.list("id", "updated_at")) {
+                    filter { eq("teacher_id", teacherId) }
+                }
+                .decodeList<RowVersionHeader>()
+        },
+        fullAllFetcher = {
+            client.postgrest.from("establishments")
+                .select {
+                    filter { eq("teacher_id", teacherId) }
+                }
+                .decodeList<Establishment>()
+        },
+        fullByIdsFetcher = { ids ->
+            client.postgrest.from("establishments")
+                .select {
+                    filter {
+                        eq("teacher_id", teacherId)
+                        isIn("id", ids)
+                    }
+                }
+                .decodeList<Establishment>()
+        },
+        sorter = { list -> list.sortedBy { it.name.lowercase(Locale.getDefault()) } }
+    )
 
     suspend fun createEstablishment(
         teacherName: String,
@@ -1009,34 +1399,172 @@ class SvtRepository(
     }
 
     // ---------------------------------------------------------
-    // 3. Enrollments (Realtime + QR Join + Teacher Validation)
+    // 3. Enrollments (Scoped Realtime only while pending + Delta Sync)
     // ---------------------------------------------------------
-    fun observeStudentEnrollment(studentId: String): Flow<Enrollment?> = observeRealtimeTable(
-        table = "enrollments",
-        channelKey = "stu_$studentId",
-        op = OperationType.GET,
-        path = "enrollments/$studentId"
-    ) {
-        client.postgrest.from("enrollments")
-            .select {
-                filter { eq("id", studentId) }
+    fun observeStudentEnrollment(studentId: String): Flow<Enrollment?> = channelFlow {
+        val cacheKey = "stu_enrollment_$studentId"
+        var currentSnap = cacheStore?.read<Enrollment>(cacheKey)
+        if (currentSnap != null) {
+            send(currentSnap!!.data)
+        }
+
+        val syncMutex = Mutex()
+        suspend fun syncEnrollment(forceFromRealtime: Boolean, forceFromLocal: Boolean): Enrollment? {
+            return syncMutex.withLock {
+                val now = System.currentTimeMillis()
+                val cached = currentSnap?.data
+                val lastSynced = currentSnap?.syncedAtMs ?: 0L
+                val invalidatedAt = tableInvalidationTimes["enrollments"] ?: 0L
+                val manualForceAt = forceRefreshTimes["enrollments"] ?: 0L
+                val isManualForce = manualForceAt > lastSynced
+                val isInvalidated = forceFromLocal || invalidatedAt > lastSynced
+                val effectiveTtl = when {
+                    forceFromRealtime -> 0L
+                    cached == null || cached.status == "pending" -> CacheTtlPolicy.TTL_PENDING_STATE_MS
+                    else -> CacheTtlPolicy.TTL_STUDENT_USER_DATA_MS
+                }
+
+                if (!forceFromRealtime && !isManualForce && !isInvalidated &&
+                    CacheTtlPolicy.isFresh(lastSynced, now, effectiveTtl, invalidatedAt)
+                ) {
+                    return@withLock cached
+                }
+                if (!isManualForce && !isInvalidated && quotaBackoffGuard.isBlocked(now)) {
+                    if (currentSnap == null) send(null)
+                    return@withLock cached
+                }
+
+                try {
+                    val syncedAt = System.currentTimeMillis()
+                    if (cached != null) {
+                        val header = withTransientRetry(OperationType.GET, "enrollments/$studentId/header") {
+                            client.postgrest.from("enrollments")
+                                .select(Columns.list("id", "updated_at")) {
+                                    filter { eq("id", studentId) }
+                                    limit(1)
+                                }
+                                .decodeList<RowVersionHeader>()
+                                .firstOrNull()
+                        }
+                        val cachedToken = RowVersionHeader.buildItemToken(updatedAt = cached.updatedAt)
+                        if (header != null && cachedToken.isNotEmpty() && header.versionToken() == cachedToken) {
+                            cacheStore?.touchSyncedAtMs(cacheKey, syncedAt)
+                            currentSnap = currentSnap?.copy(syncedAtMs = syncedAt)
+                            return@withLock cached
+                        }
+                    }
+                    val remote = withTransientRetry(OperationType.GET, "enrollments/$studentId") {
+                        client.postgrest.from("enrollments")
+                            .select { filter { eq("id", studentId) } }
+                            .decodeSingleOrNull<Enrollment>()
+                    }
+                    if (remote != null) {
+                        cacheStore?.write(cacheKey, remote, syncedAt)
+                        currentSnap = CachedSnapshot(remote, syncedAt)
+                    } else {
+                        cacheStore?.invalidate(cacheKey)
+                        currentSnap = null
+                    }
+                    send(remote)
+                    remote
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    if (currentSnap == null) throw e
+                    if (isQuotaExceededError(e)) quotaBackoffGuard.tripCooldown()
+                    cached
+                }
             }
-            .decodeSingleOrNull<Enrollment>()
+        }
+
+        val initialRemote = syncEnrollment(forceFromRealtime = false, forceFromLocal = false)
+
+        val localJob = launch {
+            tableInvalidations
+                .filter { "enrollments" in it }
+                .collectLatest {
+                    runCatching { syncEnrollment(forceFromRealtime = false, forceFromLocal = true) }
+                }
+        }
+
+        // Open Realtime ONLY while enrollment status is pending; approved/rejected students use 0 Realtime connections.
+        val realtimeJob = if (initialRemote?.status == "pending") {
+            launch {
+                val channel = client.realtime.channel("svt_enrollments_stu_$studentId")
+                val changesFlow = channel.postgresChangeFlow<PostgresAction>(schema = "public") {
+                    this.table = "enrollments"
+                    filter("student_id", FilterOperator.EQ, studentId)
+                }
+                try {
+                    channel.subscribe()
+                    changesFlow.collectLatest {
+                        delay(REALTIME_DEBOUNCE_MS)
+                        val updated = runCatching {
+                            syncEnrollment(forceFromRealtime = true, forceFromLocal = false)
+                        }.getOrNull()
+                        if (updated != null && updated.status != "pending") {
+                            throw CancellationException("Enrollment resolved")
+                        }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    // Preserve cached state and close channel cleanly
+                } finally {
+                    withContext(NonCancellable) {
+                        runCatching { channel.unsubscribe() }
+                        runCatching { client.realtime.removeChannel(channel) }
+                    }
+                }
+            }
+        } else {
+            null
+        }
+
+        try {
+            kotlinx.coroutines.awaitCancellation()
+        } finally {
+            localJob.cancel()
+            realtimeJob?.cancel()
+        }
     }
 
-    fun observeTeacherEnrollments(teacherId: String): Flow<List<Enrollment>> = observeRealtimeTable(
+    fun observeTeacherEnrollments(teacherId: String): Flow<List<Enrollment>> = observeCachedDeltaList(
         table = "enrollments",
-        channelKey = "tch_$teacherId",
+        cacheKey = "tch_enrollments_$teacherId",
+        ttlMs = CacheTtlPolicy.TTL_TEACHER_DATA_MS,
         op = OperationType.LIST,
-        path = "enrollments"
-    ) {
-        client.postgrest.from("enrollments")
-            .select {
-                filter { eq("teacher_id", teacherId) }
-            }
-            .decodeList<Enrollment>()
-            .sortedByDescending { it.requestedAt ?: SvtTimestamp(0L, 0) }
-    }
+        path = "enrollments",
+        idSelector = { it.id },
+        versionSelector = { RowVersionHeader.buildItemToken(updatedAt = it.updatedAt) },
+        headerFetcher = {
+            client.postgrest.from("enrollments")
+                .select(Columns.list("id", "updated_at")) {
+                    filter { eq("teacher_id", teacherId) }
+                }
+                .decodeList<RowVersionHeader>()
+        },
+        fullAllFetcher = {
+            client.postgrest.from("enrollments")
+                .select {
+                    filter { eq("teacher_id", teacherId) }
+                }
+                .decodeList<Enrollment>()
+        },
+        fullByIdsFetcher = { ids ->
+            client.postgrest.from("enrollments")
+                .select {
+                    filter {
+                        eq("teacher_id", teacherId)
+                        isIn("id", ids)
+                    }
+                }
+                .decodeList<Enrollment>()
+        },
+        sorter = { list -> list.sortedByDescending { it.requestedAt ?: SvtTimestamp(0L, 0) } },
+        realtimeChannelKey = "tch_$teacherId",
+        realtimeFilter = "teacher_id" to teacherId
+    )
 
     suspend fun requestEnrollment(
         classCode: ClassCode,
@@ -1158,83 +1686,7 @@ class SvtRepository(
             }
             client.postgrest.from("student_notifications").insert(notifs)
 
-            // Backfill approved_student_ids on teacher class content and glossary
-            val byClass = distinctEnrollments.groupBy { it.classId }
-            for ((classId, classEnrollments) in byClass) {
-                if (classId.isBlank()) continue
-                val clsStudentIds = classEnrollments.map { it.studentId }.distinct()
-
-                val quizzes = runCatching {
-                    client.postgrest.from("quizzes")
-                        .select { filter { eq("teacher_id", uid); eq("class_id", classId) } }
-                        .decodeList<Quiz>()
-                }.getOrDefault(emptyList())
-                for (quiz in quizzes) {
-                    val merged = (quiz.approvedStudentIds + clsStudentIds).distinct().take(500)
-                    if (merged.size > quiz.approvedStudentIds.size) {
-                        runCatching {
-                            client.postgrest.from("quizzes").update({
-                                set("approved_student_ids", merged)
-                                set("updated_at", nowIso)
-                            }) { filter { eq("id", quiz.id) } }
-                        }
-                    }
-                }
-
-                val resources = runCatching {
-                    client.postgrest.from("resources")
-                        .select { filter { eq("teacher_id", uid); eq("class_id", classId) } }
-                        .decodeList<CourseResource>()
-                }.getOrDefault(emptyList())
-                for (res in resources) {
-                    val merged = (res.approvedStudentIds + clsStudentIds).distinct().take(500)
-                    if (merged.size > res.approvedStudentIds.size) {
-                        runCatching {
-                            client.postgrest.from("resources").update({
-                                set("approved_student_ids", merged)
-                                set("updated_at", nowIso)
-                            }) { filter { eq("id", res.id) } }
-                        }
-                    }
-                }
-
-                val announcements = runCatching {
-                    client.postgrest.from("announcements")
-                        .select { filter { eq("teacher_id", uid); eq("class_id", classId) } }
-                        .decodeList<Announcement>()
-                }.getOrDefault(emptyList())
-                for (ann in announcements) {
-                    val merged = (ann.approvedStudentIds + clsStudentIds).distinct().take(500)
-                    if (merged.size > ann.approvedStudentIds.size) {
-                        runCatching {
-                            client.postgrest.from("announcements").update({
-                                set("approved_student_ids", merged)
-                                set("updated_at", nowIso)
-                            }) { filter { eq("id", ann.id) } }
-                        }
-                    }
-                }
-            }
-
-            val allStudentIds = distinctEnrollments.map { it.studentId }.distinct()
-            val glossary = runCatching {
-                client.postgrest.from("glossary_entries")
-                    .select { filter { eq("teacher_id", uid) } }
-                    .decodeList<CustomGlossaryEntry>()
-            }.getOrDefault(emptyList())
-            for (entry in glossary) {
-                val merged = (entry.approvedStudentIds + allStudentIds).distinct().take(500)
-                if (merged.size > entry.approvedStudentIds.size) {
-                    runCatching {
-                        client.postgrest.from("glossary_entries").update({
-                            set("approved_student_ids", merged)
-                            set("updated_at", nowIso)
-                        }) { filter { eq("id", entry.id) } }
-                    }
-                }
-            }
-
-            notifyTableChanged("enrollments", "student_notifications", "quizzes", "resources", "announcements", "glossary_entries")
+            notifyTableChanged("enrollments", "student_notifications")
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -1303,62 +1755,12 @@ class SvtRepository(
                 }
             }
 
-            // Remove studentId from approved_student_ids on teacher class content & glossary
-            runCatching {
-                val quizzes = client.postgrest.from("quizzes")
-                    .select { filter { eq("teacher_id", uid); eq("class_id", enrollment.classId) } }
-                    .decodeList<Quiz>()
-                quizzes.filter { studentId in it.approvedStudentIds }.forEach { q ->
-                    client.postgrest.from("quizzes").update({
-                        set("approved_student_ids", q.approvedStudentIds.filterNot { it == studentId })
-                        set("updated_at", nowIso)
-                    }) { filter { eq("id", q.id) } }
-                }
-            }
-            runCatching {
-                val resources = client.postgrest.from("resources")
-                    .select { filter { eq("teacher_id", uid); eq("class_id", enrollment.classId) } }
-                    .decodeList<CourseResource>()
-                resources.filter { studentId in it.approvedStudentIds }.forEach { r ->
-                    client.postgrest.from("resources").update({
-                        set("approved_student_ids", r.approvedStudentIds.filterNot { it == studentId })
-                        set("updated_at", nowIso)
-                    }) { filter { eq("id", r.id) } }
-                }
-            }
-            runCatching {
-                val announcements = client.postgrest.from("announcements")
-                    .select { filter { eq("teacher_id", uid); eq("class_id", enrollment.classId) } }
-                    .decodeList<Announcement>()
-                announcements.filter { studentId in it.approvedStudentIds }.forEach { a ->
-                    client.postgrest.from("announcements").update({
-                        set("approved_student_ids", a.approvedStudentIds.filterNot { it == studentId })
-                        set("updated_at", nowIso)
-                    }) { filter { eq("id", a.id) } }
-                }
-            }
-            runCatching {
-                val glossary = client.postgrest.from("glossary_entries")
-                    .select { filter { eq("teacher_id", uid) } }
-                    .decodeList<CustomGlossaryEntry>()
-                glossary.filter { studentId in it.approvedStudentIds }.forEach { g ->
-                    client.postgrest.from("glossary_entries").update({
-                        set("approved_student_ids", g.approvedStudentIds.filterNot { it == studentId })
-                        set("updated_at", nowIso)
-                    }) { filter { eq("id", g.id) } }
-                }
-            }
-
             notifyTableChanged(
                 "enrollments",
                 "quiz_attempts",
                 "video_tracking",
                 "private_messages",
-                "class_rosters",
-                "quizzes",
-                "resources",
-                "announcements",
-                "glossary_entries"
+                "class_rosters"
             )
         } catch (e: CancellationException) {
             throw e
@@ -1371,60 +1773,152 @@ class SvtRepository(
     // ---------------------------------------------------------
     // 4. Quizzes & Timed Attempts
     // ---------------------------------------------------------
-    fun observeTeacherQuizzes(teacherId: String): Flow<List<Quiz>> = observeOnDemandTable(
+    fun observeTeacherQuizzes(teacherId: String): Flow<List<Quiz>> = observeCachedDeltaList(
         table = "quizzes",
+        cacheKey = "tch_quizzes_$teacherId",
+        ttlMs = CacheTtlPolicy.TTL_TEACHER_DATA_MS,
         op = OperationType.LIST,
-        path = "quizzes"
-    ) {
-        client.postgrest.from("quizzes")
-            .select {
-                filter { eq("teacher_id", teacherId) }
-            }
-            .decodeList<Quiz>()
-            .sortedByDescending { it.createdAt ?: SvtTimestamp(0L, 0) }
-    }
-
-    fun observeStudentQuizzes(classId: String): Flow<List<Quiz>> = observeOnDemandTable(
-        table = "quizzes",
-        op = OperationType.LIST,
-        path = "quizzes"
-    ) {
-        client.postgrest.from("quizzes")
-            .select {
-                filter {
-                    eq("class_id", classId)
-                    eq("is_published", true)
+        path = "quizzes",
+        idSelector = { it.id },
+        versionSelector = { RowVersionHeader.buildItemToken(updatedAt = it.updatedAt) },
+        headerFetcher = {
+            client.postgrest.from("quizzes")
+                .select(Columns.list("id", "updated_at")) {
+                    filter { eq("teacher_id", teacherId) }
                 }
-            }
-            .decodeList<Quiz>()
-            .sortedByDescending { it.createdAt ?: SvtTimestamp(0L, 0) }
-    }
+                .decodeList<RowVersionHeader>()
+        },
+        fullAllFetcher = {
+            client.postgrest.from("quizzes")
+                .select(QUIZ_COLUMNS) {
+                    filter { eq("teacher_id", teacherId) }
+                }
+                .decodeList<Quiz>()
+        },
+        fullByIdsFetcher = { ids ->
+            client.postgrest.from("quizzes")
+                .select(QUIZ_COLUMNS) {
+                    filter {
+                        eq("teacher_id", teacherId)
+                        isIn("id", ids)
+                    }
+                }
+                .decodeList<Quiz>()
+        },
+        sorter = { list -> list.sortedByDescending { it.createdAt ?: SvtTimestamp(0L, 0) } }
+    )
 
-    fun observeTeacherAttempts(teacherId: String): Flow<List<QuizAttempt>> = observeOnDemandTable(
-        table = "quiz_attempts",
+    fun observeStudentQuizzes(classId: String): Flow<List<Quiz>> = observeCachedDeltaList(
+        table = "quizzes",
+        cacheKey = "stu_quizzes_$classId",
+        ttlMs = CacheTtlPolicy.TTL_STUDENT_STATIC_CATALOG_MS,
         op = OperationType.LIST,
-        path = "quiz_attempts"
-    ) {
-        client.postgrest.from("quiz_attempts")
-            .select {
-                filter { eq("teacher_id", teacherId) }
-            }
-            .decodeList<QuizAttempt>()
-            .sortedByDescending { it.completedAt ?: SvtTimestamp(0L, 0) }
-    }
+        path = "quizzes",
+        idSelector = { it.id },
+        versionSelector = { RowVersionHeader.buildItemToken(updatedAt = it.updatedAt) },
+        headerFetcher = {
+            client.postgrest.from("quizzes")
+                .select(Columns.list("id", "updated_at")) {
+                    filter {
+                        eq("class_id", classId)
+                        eq("is_published", true)
+                    }
+                }
+                .decodeList<RowVersionHeader>()
+        },
+        fullAllFetcher = {
+            client.postgrest.from("quizzes")
+                .select(QUIZ_COLUMNS) {
+                    filter {
+                        eq("class_id", classId)
+                        eq("is_published", true)
+                    }
+                }
+                .decodeList<Quiz>()
+        },
+        fullByIdsFetcher = { ids ->
+            client.postgrest.from("quizzes")
+                .select(QUIZ_COLUMNS) {
+                    filter {
+                        eq("class_id", classId)
+                        eq("is_published", true)
+                        isIn("id", ids)
+                    }
+                }
+                .decodeList<Quiz>()
+        },
+        sorter = { list -> list.sortedByDescending { it.createdAt ?: SvtTimestamp(0L, 0) } }
+    )
 
-    fun observeStudentAttempts(studentId: String): Flow<List<QuizAttempt>> = observeOnDemandTable(
+    fun observeTeacherAttempts(teacherId: String): Flow<List<QuizAttempt>> = observeCachedDeltaList(
         table = "quiz_attempts",
+        cacheKey = "tch_attempts_$teacherId",
+        ttlMs = CacheTtlPolicy.TTL_TEACHER_DATA_MS,
         op = OperationType.LIST,
-        path = "quiz_attempts"
-    ) {
-        client.postgrest.from("quiz_attempts")
-            .select {
-                filter { eq("student_id", studentId) }
-            }
-            .decodeList<QuizAttempt>()
-            .sortedByDescending { it.completedAt ?: SvtTimestamp(0L, 0) }
-    }
+        path = "quiz_attempts",
+        idSelector = { it.id },
+        versionSelector = { RowVersionHeader.buildItemToken(createdAt = it.createdAt) },
+        headerFetcher = {
+            client.postgrest.from("quiz_attempts")
+                .select(Columns.list("id", "created_at")) {
+                    filter { eq("teacher_id", teacherId) }
+                }
+                .decodeList<RowVersionHeader>()
+        },
+        fullAllFetcher = {
+            client.postgrest.from("quiz_attempts")
+                .select {
+                    filter { eq("teacher_id", teacherId) }
+                }
+                .decodeList<QuizAttempt>()
+        },
+        fullByIdsFetcher = { ids ->
+            client.postgrest.from("quiz_attempts")
+                .select {
+                    filter {
+                        eq("teacher_id", teacherId)
+                        isIn("id", ids)
+                    }
+                }
+                .decodeList<QuizAttempt>()
+        },
+        sorter = { list -> list.sortedByDescending { it.completedAt ?: SvtTimestamp(0L, 0) } }
+    )
+
+    fun observeStudentAttempts(studentId: String): Flow<List<QuizAttempt>> = observeCachedDeltaList(
+        table = "quiz_attempts",
+        cacheKey = "stu_attempts_$studentId",
+        ttlMs = CacheTtlPolicy.TTL_STUDENT_USER_DATA_MS,
+        op = OperationType.LIST,
+        path = "quiz_attempts",
+        idSelector = { it.id },
+        versionSelector = { RowVersionHeader.buildItemToken(createdAt = it.createdAt) },
+        headerFetcher = {
+            client.postgrest.from("quiz_attempts")
+                .select(Columns.list("id", "created_at")) {
+                    filter { eq("student_id", studentId) }
+                }
+                .decodeList<RowVersionHeader>()
+        },
+        fullAllFetcher = {
+            client.postgrest.from("quiz_attempts")
+                .select {
+                    filter { eq("student_id", studentId) }
+                }
+                .decodeList<QuizAttempt>()
+        },
+        fullByIdsFetcher = { ids ->
+            client.postgrest.from("quiz_attempts")
+                .select {
+                    filter {
+                        eq("student_id", studentId)
+                        isIn("id", ids)
+                    }
+                }
+                .decodeList<QuizAttempt>()
+        },
+        sorter = { list -> list.sortedByDescending { it.completedAt ?: SvtTimestamp(0L, 0) } }
+    )
 
     suspend fun createQuizForClass(
         classId: String,
@@ -1462,7 +1956,7 @@ class SvtRepository(
             description = cleanDesc,
             chapterSvt = cleanChapter,
             questions = cleanQuestions,
-            approvedStudentIds = cleanStudents,
+            approvedStudentIds = emptyList(),
             isPublished = true,
             isDownloadable = isDownloadable,
             createdAt = now,
@@ -1671,55 +2165,145 @@ class SvtRepository(
     // ---------------------------------------------------------
     // 5. Resources (Supabase Storage + Postgrest) & Video Tracking
     // ---------------------------------------------------------
-    fun observeTeacherResources(teacherId: String): Flow<List<CourseResource>> = observeOnDemandTable(
+    fun observeTeacherResources(teacherId: String): Flow<List<CourseResource>> = observeCachedDeltaList(
         table = "resources",
+        cacheKey = "tch_resources_$teacherId",
+        ttlMs = CacheTtlPolicy.TTL_TEACHER_DATA_MS,
         op = OperationType.LIST,
-        path = "resources"
-    ) {
-        client.postgrest.from("resources")
-            .select {
-                filter { eq("teacher_id", teacherId) }
-            }
-            .decodeList<CourseResource>()
-            .sortedByDescending { it.createdAt ?: SvtTimestamp(0L, 0) }
-    }
+        path = "resources",
+        idSelector = { it.id },
+        versionSelector = { RowVersionHeader.buildItemToken(updatedAt = it.updatedAt) },
+        headerFetcher = {
+            client.postgrest.from("resources")
+                .select(Columns.list("id", "updated_at")) {
+                    filter { eq("teacher_id", teacherId) }
+                }
+                .decodeList<RowVersionHeader>()
+        },
+        fullAllFetcher = {
+            client.postgrest.from("resources")
+                .select(RESOURCE_COLUMNS) {
+                    filter { eq("teacher_id", teacherId) }
+                }
+                .decodeList<CourseResource>()
+        },
+        fullByIdsFetcher = { ids ->
+            client.postgrest.from("resources")
+                .select(RESOURCE_COLUMNS) {
+                    filter {
+                        eq("teacher_id", teacherId)
+                        isIn("id", ids)
+                    }
+                }
+                .decodeList<CourseResource>()
+        },
+        sorter = { list -> list.sortedByDescending { it.createdAt ?: SvtTimestamp(0L, 0) } }
+    )
 
-    fun observeStudentResources(classId: String): Flow<List<CourseResource>> = observeOnDemandTable(
+    fun observeStudentResources(classId: String): Flow<List<CourseResource>> = observeCachedDeltaList(
         table = "resources",
+        cacheKey = "stu_resources_$classId",
+        ttlMs = CacheTtlPolicy.TTL_STUDENT_STATIC_CATALOG_MS,
         op = OperationType.LIST,
-        path = "resources"
-    ) {
-        client.postgrest.from("resources")
-            .select {
-                filter { eq("class_id", classId) }
-            }
-            .decodeList<CourseResource>()
-            .sortedByDescending { it.createdAt ?: SvtTimestamp(0L, 0) }
-    }
+        path = "resources",
+        idSelector = { it.id },
+        versionSelector = { RowVersionHeader.buildItemToken(updatedAt = it.updatedAt) },
+        headerFetcher = {
+            client.postgrest.from("resources")
+                .select(Columns.list("id", "updated_at")) {
+                    filter { eq("class_id", classId) }
+                }
+                .decodeList<RowVersionHeader>()
+        },
+        fullAllFetcher = {
+            client.postgrest.from("resources")
+                .select(RESOURCE_COLUMNS) {
+                    filter { eq("class_id", classId) }
+                }
+                .decodeList<CourseResource>()
+        },
+        fullByIdsFetcher = { ids ->
+            client.postgrest.from("resources")
+                .select(RESOURCE_COLUMNS) {
+                    filter {
+                        eq("class_id", classId)
+                        isIn("id", ids)
+                    }
+                }
+                .decodeList<CourseResource>()
+        },
+        sorter = { list -> list.sortedByDescending { it.createdAt ?: SvtTimestamp(0L, 0) } }
+    )
 
-    fun observeTeacherVideoTracking(teacherId: String): Flow<List<VideoTracking>> = observeOnDemandTable(
+    fun observeTeacherVideoTracking(teacherId: String): Flow<List<VideoTracking>> = observeCachedDeltaList(
         table = "video_tracking",
+        cacheKey = "tch_video_tracking_$teacherId",
+        ttlMs = CacheTtlPolicy.TTL_TEACHER_DATA_MS,
         op = OperationType.LIST,
-        path = "video_tracking"
-    ) {
-        client.postgrest.from("video_tracking")
-            .select {
-                filter { eq("teacher_id", teacherId) }
-            }
-            .decodeList<VideoTracking>()
-    }
+        path = "video_tracking",
+        idSelector = { it.id },
+        versionSelector = { RowVersionHeader.buildItemToken(updatedAt = it.updatedAt) },
+        headerFetcher = {
+            client.postgrest.from("video_tracking")
+                .select(Columns.list("id", "updated_at")) {
+                    filter { eq("teacher_id", teacherId) }
+                }
+                .decodeList<RowVersionHeader>()
+        },
+        fullAllFetcher = {
+            client.postgrest.from("video_tracking")
+                .select {
+                    filter { eq("teacher_id", teacherId) }
+                }
+                .decodeList<VideoTracking>()
+        },
+        fullByIdsFetcher = { ids ->
+            client.postgrest.from("video_tracking")
+                .select {
+                    filter {
+                        eq("teacher_id", teacherId)
+                        isIn("id", ids)
+                    }
+                }
+                .decodeList<VideoTracking>()
+        },
+        sorter = { it }
+    )
 
-    fun observeStudentVideoTracking(studentId: String): Flow<List<VideoTracking>> = observeOnDemandTable(
+    fun observeStudentVideoTracking(studentId: String): Flow<List<VideoTracking>> = observeCachedDeltaList(
         table = "video_tracking",
+        cacheKey = "stu_video_tracking_$studentId",
+        ttlMs = CacheTtlPolicy.TTL_STUDENT_USER_DATA_MS,
         op = OperationType.LIST,
-        path = "video_tracking"
-    ) {
-        client.postgrest.from("video_tracking")
-            .select {
-                filter { eq("student_id", studentId) }
-            }
-            .decodeList<VideoTracking>()
-    }
+        path = "video_tracking",
+        idSelector = { it.id },
+        versionSelector = { RowVersionHeader.buildItemToken(updatedAt = it.updatedAt) },
+        headerFetcher = {
+            client.postgrest.from("video_tracking")
+                .select(Columns.list("id", "updated_at")) {
+                    filter { eq("student_id", studentId) }
+                }
+                .decodeList<RowVersionHeader>()
+        },
+        fullAllFetcher = {
+            client.postgrest.from("video_tracking")
+                .select {
+                    filter { eq("student_id", studentId) }
+                }
+                .decodeList<VideoTracking>()
+        },
+        fullByIdsFetcher = { ids ->
+            client.postgrest.from("video_tracking")
+                .select {
+                    filter {
+                        eq("student_id", studentId)
+                        isIn("id", ids)
+                    }
+                }
+                .decodeList<VideoTracking>()
+        },
+        sorter = { it }
+    )
 
     suspend fun createResource(
         classId: String,
@@ -1751,7 +2335,7 @@ class SvtRepository(
             type = type,
             fileUrl = cleanUrl,
             durationSeconds = durationSeconds.coerceIn(0L, 86400L),
-            approvedStudentIds = cleanStudents,
+            approvedStudentIds = emptyList(),
             isDownloadable = isDownloadable,
             createdAt = now,
             updatedAt = now
@@ -1868,7 +2452,7 @@ class SvtRepository(
                 type = type,
                 fileUrl = publicUrl,
                 durationSeconds = durationSeconds.coerceIn(0L, 86400L),
-                approvedStudentIds = cleanStudents,
+                approvedStudentIds = emptyList(),
                 isDownloadable = isDownloadable,
                 createdAt = now,
                 updatedAt = now
@@ -2055,31 +2639,75 @@ class SvtRepository(
     // ---------------------------------------------------------
     // 6. Announcements
     // ---------------------------------------------------------
-    fun observeTeacherAnnouncements(teacherId: String): Flow<List<Announcement>> = observeOnDemandTable(
+    fun observeTeacherAnnouncements(teacherId: String): Flow<List<Announcement>> = observeCachedDeltaList(
         table = "announcements",
+        cacheKey = "tch_announcements_$teacherId",
+        ttlMs = CacheTtlPolicy.TTL_TEACHER_DATA_MS,
         op = OperationType.LIST,
-        path = "announcements"
-    ) {
-        client.postgrest.from("announcements")
-            .select {
-                filter { eq("teacher_id", teacherId) }
-            }
-            .decodeList<Announcement>()
-            .sortedByDescending { it.createdAt ?: SvtTimestamp(0L, 0) }
-    }
+        path = "announcements",
+        idSelector = { it.id },
+        versionSelector = { RowVersionHeader.buildItemToken(updatedAt = it.updatedAt) },
+        headerFetcher = {
+            client.postgrest.from("announcements")
+                .select(Columns.list("id", "updated_at")) {
+                    filter { eq("teacher_id", teacherId) }
+                }
+                .decodeList<RowVersionHeader>()
+        },
+        fullAllFetcher = {
+            client.postgrest.from("announcements")
+                .select(ANNOUNCEMENT_COLUMNS) {
+                    filter { eq("teacher_id", teacherId) }
+                }
+                .decodeList<Announcement>()
+        },
+        fullByIdsFetcher = { ids ->
+            client.postgrest.from("announcements")
+                .select(ANNOUNCEMENT_COLUMNS) {
+                    filter {
+                        eq("teacher_id", teacherId)
+                        isIn("id", ids)
+                    }
+                }
+                .decodeList<Announcement>()
+        },
+        sorter = { list -> list.sortedByDescending { it.createdAt ?: SvtTimestamp(0L, 0) } }
+    )
 
-    fun observeStudentAnnouncements(classId: String): Flow<List<Announcement>> = observeOnDemandTable(
+    fun observeStudentAnnouncements(classId: String): Flow<List<Announcement>> = observeCachedDeltaList(
         table = "announcements",
+        cacheKey = "stu_announcements_$classId",
+        ttlMs = CacheTtlPolicy.TTL_STUDENT_STATIC_CATALOG_MS,
         op = OperationType.LIST,
-        path = "announcements"
-    ) {
-        client.postgrest.from("announcements")
-            .select {
-                filter { eq("class_id", classId) }
-            }
-            .decodeList<Announcement>()
-            .sortedByDescending { it.createdAt ?: SvtTimestamp(0L, 0) }
-    }
+        path = "announcements",
+        idSelector = { it.id },
+        versionSelector = { RowVersionHeader.buildItemToken(updatedAt = it.updatedAt) },
+        headerFetcher = {
+            client.postgrest.from("announcements")
+                .select(Columns.list("id", "updated_at")) {
+                    filter { eq("class_id", classId) }
+                }
+                .decodeList<RowVersionHeader>()
+        },
+        fullAllFetcher = {
+            client.postgrest.from("announcements")
+                .select(ANNOUNCEMENT_COLUMNS) {
+                    filter { eq("class_id", classId) }
+                }
+                .decodeList<Announcement>()
+        },
+        fullByIdsFetcher = { ids ->
+            client.postgrest.from("announcements")
+                .select(ANNOUNCEMENT_COLUMNS) {
+                    filter {
+                        eq("class_id", classId)
+                        isIn("id", ids)
+                    }
+                }
+                .decodeList<Announcement>()
+        },
+        sorter = { list -> list.sortedByDescending { it.createdAt ?: SvtTimestamp(0L, 0) } }
+    )
 
     suspend fun createAnnouncement(
         classId: String,
@@ -2103,7 +2731,7 @@ class SvtRepository(
             teacherId = uid,
             title = cleanTitle,
             content = cleanContent,
-            approvedStudentIds = cleanStudents,
+            approvedStudentIds = emptyList(),
             createdAt = now,
             updatedAt = now
         )
@@ -2153,35 +2781,97 @@ class SvtRepository(
     }
 
     // ---------------------------------------------------------
-    // 7. Private Messaging (Realtime — Strictly Student <-> Teacher)
+    // 7. Private Messaging (Realtime strictly while Messaging tab is active)
     // ---------------------------------------------------------
-    fun observeTeacherMessages(teacherId: String): Flow<List<PrivateMessage>> = observeRealtimeTable(
+    fun observeTeacherMessages(
+        teacherId: String,
+        realtimeActive: Flow<Boolean> = flowOf(false)
+    ): Flow<List<PrivateMessage>> = observeCachedDeltaList(
         table = "private_messages",
-        channelKey = "msg_tch_$teacherId",
+        cacheKey = "tch_messages_$teacherId",
+        ttlMs = CacheTtlPolicy.TTL_TEACHER_DATA_MS,
         op = OperationType.LIST,
-        path = "private_messages"
-    ) {
-        client.postgrest.from("private_messages")
-            .select {
-                filter { eq("teacher_id", teacherId) }
-            }
-            .decodeList<PrivateMessage>()
-            .sortedBy { it.createdAt ?: SvtTimestamp(0L, 0) }
-    }
+        path = "private_messages",
+        idSelector = { it.id },
+        versionSelector = { RowVersionHeader.buildItemToken(createdAt = it.createdAt, isRead = it.isRead) },
+        headerFetcher = {
+            client.postgrest.from("private_messages")
+                .select(Columns.list("id", "is_read", "created_at")) {
+                    filter { eq("teacher_id", teacherId) }
+                    order("created_at", Order.DESCENDING)
+                    limit(300)
+                }
+                .decodeList<RowVersionHeader>()
+        },
+        fullAllFetcher = {
+            client.postgrest.from("private_messages")
+                .select {
+                    filter { eq("teacher_id", teacherId) }
+                    order("created_at", Order.DESCENDING)
+                    limit(300)
+                }
+                .decodeList<PrivateMessage>()
+        },
+        fullByIdsFetcher = { ids ->
+            client.postgrest.from("private_messages")
+                .select {
+                    filter {
+                        eq("teacher_id", teacherId)
+                        isIn("id", ids)
+                    }
+                }
+                .decodeList<PrivateMessage>()
+        },
+        sorter = { list -> list.sortedBy { it.createdAt ?: SvtTimestamp(0L, 0) } },
+        realtimeChannelKey = "msg_tch_$teacherId",
+        realtimeFilter = "teacher_id" to teacherId,
+        realtimeActiveFlow = realtimeActive
+    )
 
-    fun observeStudentMessages(studentId: String): Flow<List<PrivateMessage>> = observeRealtimeTable(
+    fun observeStudentMessages(
+        studentId: String,
+        realtimeActive: Flow<Boolean> = flowOf(false)
+    ): Flow<List<PrivateMessage>> = observeCachedDeltaList(
         table = "private_messages",
-        channelKey = "msg_stu_$studentId",
+        cacheKey = "stu_messages_$studentId",
+        ttlMs = CacheTtlPolicy.TTL_STUDENT_MESSAGES_BG_MS,
         op = OperationType.LIST,
-        path = "private_messages"
-    ) {
-        client.postgrest.from("private_messages")
-            .select {
-                filter { eq("student_id", studentId) }
-            }
-            .decodeList<PrivateMessage>()
-            .sortedBy { it.createdAt ?: SvtTimestamp(0L, 0) }
-    }
+        path = "private_messages",
+        idSelector = { it.id },
+        versionSelector = { RowVersionHeader.buildItemToken(createdAt = it.createdAt, isRead = it.isRead) },
+        headerFetcher = {
+            client.postgrest.from("private_messages")
+                .select(Columns.list("id", "is_read", "created_at")) {
+                    filter { eq("student_id", studentId) }
+                    order("created_at", Order.DESCENDING)
+                    limit(300)
+                }
+                .decodeList<RowVersionHeader>()
+        },
+        fullAllFetcher = {
+            client.postgrest.from("private_messages")
+                .select {
+                    filter { eq("student_id", studentId) }
+                    order("created_at", Order.DESCENDING)
+                    limit(300)
+                }
+                .decodeList<PrivateMessage>()
+        },
+        fullByIdsFetcher = { ids ->
+            client.postgrest.from("private_messages")
+                .select {
+                    filter {
+                        eq("student_id", studentId)
+                        isIn("id", ids)
+                    }
+                }
+                .decodeList<PrivateMessage>()
+        },
+        sorter = { list -> list.sortedBy { it.createdAt ?: SvtTimestamp(0L, 0) } },
+        realtimeChannelKey = "msg_stu_$studentId",
+        realtimeFilter = "student_id" to studentId,
+        realtimeActiveFlow = realtimeActive
+    )
 
     suspend fun sendPrivateMessage(
         classId: String,
@@ -2275,30 +2965,68 @@ class SvtRepository(
     // ---------------------------------------------------------
     // 7b. Teacher Custom Glossary Notions
     // ---------------------------------------------------------
-    fun observeTeacherGlossaryEntries(teacherId: String): Flow<List<CustomGlossaryEntry>> = observeOnDemandTable(
+    fun observeTeacherGlossaryEntries(teacherId: String): Flow<List<CustomGlossaryEntry>> = observeCachedDeltaList(
         table = "glossary_entries",
+        cacheKey = "tch_glossary_$teacherId",
+        ttlMs = CacheTtlPolicy.TTL_TEACHER_DATA_MS,
         op = OperationType.LIST,
-        path = "glossary_entries"
-    ) {
-        client.postgrest.from("glossary_entries")
-            .select {
-                filter { eq("teacher_id", teacherId) }
-            }
-            .decodeList<CustomGlossaryEntry>()
-            .sortedBy { it.term.lowercase(Locale.getDefault()) }
-    }
+        path = "glossary_entries",
+        idSelector = { it.id },
+        versionSelector = { RowVersionHeader.buildItemToken(updatedAt = it.updatedAt) },
+        headerFetcher = {
+            client.postgrest.from("glossary_entries")
+                .select(Columns.list("id", "updated_at")) {
+                    filter { eq("teacher_id", teacherId) }
+                }
+                .decodeList<RowVersionHeader>()
+        },
+        fullAllFetcher = {
+            client.postgrest.from("glossary_entries")
+                .select(GLOSSARY_COLUMNS) {
+                    filter { eq("teacher_id", teacherId) }
+                }
+                .decodeList<CustomGlossaryEntry>()
+        },
+        fullByIdsFetcher = { ids ->
+            client.postgrest.from("glossary_entries")
+                .select(GLOSSARY_COLUMNS) {
+                    filter {
+                        eq("teacher_id", teacherId)
+                        isIn("id", ids)
+                    }
+                }
+                .decodeList<CustomGlossaryEntry>()
+        },
+        sorter = { list -> list.sortedBy { it.term.lowercase(Locale.getDefault()) } }
+    )
 
-    fun observeStudentGlossaryEntries(studentId: String): Flow<List<CustomGlossaryEntry>> = observeOnDemandTable(
+    fun observeStudentGlossaryEntries(studentId: String): Flow<List<CustomGlossaryEntry>> = observeCachedDeltaList(
         table = "glossary_entries",
+        cacheKey = "stu_glossary_$studentId",
+        ttlMs = CacheTtlPolicy.TTL_STUDENT_STATIC_CATALOG_MS,
         op = OperationType.LIST,
-        path = "glossary_entries"
-    ) {
-        // RLS enforces student access (approvedStudentIds or enrolled with teacher)
-        client.postgrest.from("glossary_entries")
-            .select()
-            .decodeList<CustomGlossaryEntry>()
-            .sortedBy { it.term.lowercase(Locale.getDefault()) }
-    }
+        path = "glossary_entries",
+        idSelector = { it.id },
+        versionSelector = { RowVersionHeader.buildItemToken(updatedAt = it.updatedAt) },
+        headerFetcher = {
+            client.postgrest.from("glossary_entries")
+                .select(Columns.list("id", "updated_at"))
+                .decodeList<RowVersionHeader>()
+        },
+        fullAllFetcher = {
+            client.postgrest.from("glossary_entries")
+                .select(GLOSSARY_COLUMNS)
+                .decodeList<CustomGlossaryEntry>()
+        },
+        fullByIdsFetcher = { ids ->
+            client.postgrest.from("glossary_entries")
+                .select(GLOSSARY_COLUMNS) {
+                    filter { isIn("id", ids) }
+                }
+                .decodeList<CustomGlossaryEntry>()
+        },
+        sorter = { list -> list.sortedBy { it.term.lowercase(Locale.getDefault()) } }
+    )
 
     suspend fun createCustomGlossaryEntry(
         teacherName: String,
@@ -2317,7 +3045,6 @@ class SvtRepository(
         val cleanDef = definition.trim().take(1500)
         val cleanHint = keyHint.trim().take(400)
         val cleanKeywords = keywords.map { it.trim() }.filter { it.isNotEmpty() }.distinct().take(15)
-        val cleanStudents = approvedStudentIds.map { it.trim() }.filter { it.isNotEmpty() }.distinct().take(500)
         require(cleanTerm.length >= 2 && cleanDef.length >= 4) {
             "Term and definition are required"
         }
@@ -2331,7 +3058,7 @@ class SvtRepository(
             definition = cleanDef,
             keyHint = cleanHint,
             keywords = cleanKeywords,
-            approvedStudentIds = cleanStudents,
+            approvedStudentIds = emptyList(),
             createdAt = now,
             updatedAt = now
         )
@@ -2367,21 +3094,46 @@ class SvtRepository(
     }
 
     // ---------------------------------------------------------
-    // 8. Student Notifications (Realtime — including Badge Unlocks)
+    // 8. Student Notifications (On-demand Delta Sync — No Realtime)
     // ---------------------------------------------------------
-    fun observeStudentNotifications(studentId: String): Flow<List<StudentNotification>> = observeRealtimeTable(
+    fun observeStudentNotifications(studentId: String): Flow<List<StudentNotification>> = observeCachedDeltaList(
         table = "student_notifications",
-        channelKey = "notif_$studentId",
+        cacheKey = "stu_notifications_$studentId",
+        ttlMs = CacheTtlPolicy.TTL_STUDENT_USER_DATA_MS,
         op = OperationType.LIST,
-        path = "student_notifications"
-    ) {
-        client.postgrest.from("student_notifications")
-            .select {
-                filter { eq("student_id", studentId) }
-            }
-            .decodeList<StudentNotification>()
-            .sortedByDescending { it.createdAt ?: SvtTimestamp(0L, 0) }
-    }
+        path = "student_notifications",
+        idSelector = { it.id },
+        versionSelector = { RowVersionHeader.buildItemToken(createdAt = it.createdAt, isRead = it.isRead) },
+        headerFetcher = {
+            client.postgrest.from("student_notifications")
+                .select(Columns.list("id", "is_read", "created_at")) {
+                    filter { eq("student_id", studentId) }
+                    order("created_at", Order.DESCENDING)
+                    limit(40)
+                }
+                .decodeList<RowVersionHeader>()
+        },
+        fullAllFetcher = {
+            client.postgrest.from("student_notifications")
+                .select(NOTIFICATION_COLUMNS) {
+                    filter { eq("student_id", studentId) }
+                    order("created_at", Order.DESCENDING)
+                    limit(40)
+                }
+                .decodeList<StudentNotification>()
+        },
+        fullByIdsFetcher = { ids ->
+            client.postgrest.from("student_notifications")
+                .select(NOTIFICATION_COLUMNS) {
+                    filter {
+                        eq("student_id", studentId)
+                        isIn("id", ids)
+                    }
+                }
+                .decodeList<StudentNotification>()
+        },
+        sorter = { list -> list.sortedByDescending { it.createdAt ?: SvtTimestamp(0L, 0) } }
+    )
 
     suspend fun createBadgeNotification(
         studentId: String,
@@ -2437,31 +3189,70 @@ class SvtRepository(
     // ---------------------------------------------------------
     // 9. Class Rosters (Excel Import & Provisional Passwords)
     // ---------------------------------------------------------
-    fun observeTeacherRoster(teacherId: String): Flow<List<RosterStudent>> = observeOnDemandTable(
+    fun observeTeacherRoster(teacherId: String): Flow<List<RosterStudent>> = observeCachedDeltaList(
         table = "class_rosters",
+        cacheKey = "tch_roster_$teacherId",
+        ttlMs = CacheTtlPolicy.TTL_TEACHER_DATA_MS,
         op = OperationType.LIST,
-        path = "class_rosters"
-    ) {
-        client.postgrest.from("class_rosters")
-            .select {
-                filter { eq("teacher_id", teacherId) }
-            }
-            .decodeList<RosterStudent>()
-            .sortedBy { it.fullName.lowercase(Locale.getDefault()) }
-    }
+        path = "class_rosters",
+        idSelector = { it.id },
+        versionSelector = { RowVersionHeader.buildItemToken(updatedAt = it.updatedAt) },
+        headerFetcher = {
+            client.postgrest.from("class_rosters")
+                .select(Columns.list("id", "updated_at")) {
+                    filter { eq("teacher_id", teacherId) }
+                }
+                .decodeList<RowVersionHeader>()
+        },
+        fullAllFetcher = {
+            client.postgrest.from("class_rosters")
+                .select {
+                    filter { eq("teacher_id", teacherId) }
+                }
+                .decodeList<RosterStudent>()
+        },
+        fullByIdsFetcher = { ids ->
+            client.postgrest.from("class_rosters")
+                .select {
+                    filter {
+                        eq("teacher_id", teacherId)
+                        isIn("id", ids)
+                    }
+                }
+                .decodeList<RosterStudent>()
+        },
+        sorter = { list -> list.sortedBy { it.fullName.lowercase(Locale.getDefault()) } }
+    )
 
-    fun observeStudentRoster(studentUid: String): Flow<RosterStudent?> = observeOnDemandTable(
+    fun observeStudentRoster(studentUid: String): Flow<RosterStudent?> = observeCachedSingleItem(
         table = "class_rosters",
-        op = OperationType.LIST,
-        path = "class_rosters"
-    ) {
-        client.postgrest.from("class_rosters")
-            .select {
-                filter { eq("student_uid", studentUid) }
-            }
-            .decodeList<RosterStudent>()
-            .firstOrNull()
-    }
+        cacheKey = "stu_roster_$studentUid",
+        ttlSelector = { cached ->
+            if (cached == null) CacheTtlPolicy.TTL_STUDENT_USER_DATA_MS
+            else CacheTtlPolicy.TTL_STUDENT_STATIC_CATALOG_MS
+        },
+        op = OperationType.GET,
+        path = "class_rosters",
+        versionSelector = { RowVersionHeader.buildItemToken(updatedAt = it.updatedAt) },
+        headerFetcher = {
+            client.postgrest.from("class_rosters")
+                .select(Columns.list("id", "updated_at")) {
+                    filter { eq("student_uid", studentUid) }
+                    limit(1)
+                }
+                .decodeList<RowVersionHeader>()
+                .firstOrNull()
+        },
+        fullFetcher = {
+            client.postgrest.from("class_rosters")
+                .select {
+                    filter { eq("student_uid", studentUid) }
+                    limit(1)
+                }
+                .decodeList<RosterStudent>()
+                .firstOrNull()
+        }
+    )
 
     suspend fun saveRosterStudent(roster: RosterStudent, notify: Boolean = true): RosterStudent {
         val uid = requireUserId()
@@ -2553,31 +3344,75 @@ class SvtRepository(
     // ---------------------------------------------------------
     // 10. Teacher-Published App Updates (HTTPS distribution URL)
     // ---------------------------------------------------------
-    fun observeTeacherAppUpdates(teacherId: String): Flow<List<AppUpdateRelease>> = observeOnDemandTable(
+    fun observeTeacherAppUpdates(teacherId: String): Flow<List<AppUpdateRelease>> = observeCachedDeltaList(
         table = "app_updates",
+        cacheKey = "tch_app_updates_$teacherId",
+        ttlMs = CacheTtlPolicy.TTL_TEACHER_DATA_MS,
         op = OperationType.LIST,
-        path = "app_updates"
-    ) {
-        client.postgrest.from("app_updates")
-            .select {
-                filter { eq("teacher_id", teacherId) }
-            }
-            .decodeList<AppUpdateRelease>()
-            .sortedByDescending { it.versionCode }
-    }
+        path = "app_updates",
+        idSelector = { it.id },
+        versionSelector = { RowVersionHeader.buildItemToken(updatedAt = it.updatedAt) },
+        headerFetcher = {
+            client.postgrest.from("app_updates")
+                .select(Columns.list("id", "updated_at")) {
+                    filter { eq("teacher_id", teacherId) }
+                }
+                .decodeList<RowVersionHeader>()
+        },
+        fullAllFetcher = {
+            client.postgrest.from("app_updates")
+                .select {
+                    filter { eq("teacher_id", teacherId) }
+                }
+                .decodeList<AppUpdateRelease>()
+        },
+        fullByIdsFetcher = { ids ->
+            client.postgrest.from("app_updates")
+                .select {
+                    filter {
+                        eq("teacher_id", teacherId)
+                        isIn("id", ids)
+                    }
+                }
+                .decodeList<AppUpdateRelease>()
+        },
+        sorter = { list -> list.sortedByDescending { it.versionCode } }
+    )
 
-    fun observeClassAppUpdates(classId: String): Flow<List<AppUpdateRelease>> = observeOnDemandTable(
+    fun observeClassAppUpdates(classId: String): Flow<List<AppUpdateRelease>> = observeCachedDeltaList(
         table = "app_updates",
+        cacheKey = "stu_app_updates_$classId",
+        ttlMs = CacheTtlPolicy.TTL_STUDENT_STATIC_CATALOG_MS,
         op = OperationType.LIST,
-        path = "app_updates"
-    ) {
-        client.postgrest.from("app_updates")
-            .select {
-                filter { eq("class_id", classId) }
-            }
-            .decodeList<AppUpdateRelease>()
-            .sortedByDescending { it.versionCode }
-    }
+        path = "app_updates",
+        idSelector = { it.id },
+        versionSelector = { RowVersionHeader.buildItemToken(updatedAt = it.updatedAt) },
+        headerFetcher = {
+            client.postgrest.from("app_updates")
+                .select(Columns.list("id", "updated_at")) {
+                    filter { eq("class_id", classId) }
+                }
+                .decodeList<RowVersionHeader>()
+        },
+        fullAllFetcher = {
+            client.postgrest.from("app_updates")
+                .select {
+                    filter { eq("class_id", classId) }
+                }
+                .decodeList<AppUpdateRelease>()
+        },
+        fullByIdsFetcher = { ids ->
+            client.postgrest.from("app_updates")
+                .select {
+                    filter {
+                        eq("class_id", classId)
+                        isIn("id", ids)
+                    }
+                }
+                .decodeList<AppUpdateRelease>()
+        },
+        sorter = { list -> list.sortedByDescending { it.versionCode } }
+    )
 
     suspend fun publishAppUpdate(
         classId: String,
@@ -2675,12 +3510,48 @@ class SvtRepository(
     companion object {
         const val COURSE_RESOURCES_BUCKET = "course-resources"
         const val MAX_CHUNKED_UPLOAD_BYTES: Long = 20L * 1024L * 1024L
+        private const val REALTIME_DEBOUNCE_MS = 800L
         private val VALID_RESOURCE_URL_REGEX =
             Regex("^(https://.+|firestore://resource_chunks/[a-zA-Z0-9_-]+.*)")
         private val INVALID_ID_CHARS_REGEX = Regex("[^a-zA-Z0-9_-]")
         private val VALID_CLASS_CODE_ID_REGEX = Regex("^[a-zA-Z0-9_-]{1,128}$")
 
+        private val TEACHER_SUMMARY_COLUMNS = Columns.list(
+            "id", "user_id", "full_name", "phone_number", "role", "massar_code",
+            "birth_date", "email", "establishment", "status", "must_change_password",
+            "accepted_terms", "xp", "streak_days", "last_login_date", "badges",
+            "device_id", "device_model", "created_at", "updated_at"
+        )
+
+        private val QUIZ_COLUMNS = Columns.list(
+            "id", "class_id", "teacher_id", "title", "description", "chapter_svt",
+            "questions", "is_published", "is_downloadable", "created_at", "updated_at"
+        )
+
+        private val RESOURCE_COLUMNS = Columns.list(
+            "id", "class_id", "teacher_id", "title", "description", "type",
+            "file_url", "duration_seconds", "is_downloadable", "created_at", "updated_at"
+        )
+
+        private val ANNOUNCEMENT_COLUMNS = Columns.list(
+            "id", "class_id", "teacher_id", "title", "content", "attachment_url",
+            "created_at", "updated_at"
+        )
+
+        private val GLOSSARY_COLUMNS = Columns.list(
+            "id", "teacher_id", "teacher_name", "domain", "term", "definition",
+            "key_hint", "keywords", "created_at", "updated_at"
+        )
+
+        private val NOTIFICATION_COLUMNS = Columns.list(
+            "id", "student_id", "teacher_id", "type", "title", "body",
+            "is_read", "created_at"
+        )
+
         private val tableInvalidations = MutableSharedFlow<Set<String>>(extraBufferCapacity = 64)
+        private val quotaBackoffGuard = QuotaBackoffGuard()
+        private val tableInvalidationTimes = ConcurrentHashMap<String, Long>()
+        private val forceRefreshTimes = ConcurrentHashMap<String, Long>()
 
         @OptIn(ExperimentalCoroutinesApi::class)
         internal fun <T> observeOnDemandFlow(
@@ -2728,7 +3599,7 @@ class SvtRepository(
             if (metrics.watchedPercentage >= 100.0 && existing.watchedPercentage < 100.0) return false
             val pctGain = metrics.watchedPercentage - existing.watchedPercentage
             val posGain = metrics.maxPositionSeconds - existing.maxPositionSeconds
-            return posGain < 5L && pctGain < 5.0
+            return posGain < 15L && pctGain < 10.0
         }
 
         fun computeVideoTrackingMetrics(

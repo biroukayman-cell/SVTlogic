@@ -11,6 +11,7 @@ import com.example.core.AppUpdateUrlHelper
 import com.example.core.AuthSessionDraft
 import com.example.core.AvatarStorageHelper
 import com.example.core.BiometricAuthHelper
+import com.example.core.CacheTtlPolicy
 import com.example.core.CachedPdfFileInput
 import com.example.core.ConnectivityObserver
 import com.example.core.DeviceSessionManager
@@ -187,9 +188,12 @@ class SvtMainViewModel(
     val isAcceptingTerms: StateFlow<Boolean> = _isAcceptingTerms.asStateFlow()
 
     private val _sessionEnded = MutableStateFlow(false)
+    private val _isMessagingTabActive = MutableStateFlow(false)
     private val _profileRetryTrigger = MutableStateFlow(0)
     private val _streamRetryTrigger = MutableStateFlow(0)
     private val _authReloadTick = MutableStateFlow(0)
+    private var lastNotificationRefreshMs = 0L
+    private var lastManualStreamRetryMs = 0L
 
     private val authActiveForUserFlow: Flow<Boolean> = SupabaseClientProvider.authStateFlow()
         .map { user -> user?.id == currentUserId }
@@ -397,7 +401,7 @@ class SvtMainViewModel(
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STREAM_STOP_TIMEOUT_MS), emptyList())
 
     val teacherMessages: StateFlow<List<PrivateMessage>> = canTeacherAccessFlow.flatMapLatest { eligible ->
-        if (eligible) repository.observeTeacherMessages(currentUserId)
+        if (eligible) repository.observeTeacherMessages(currentUserId, _isMessagingTabActive)
             .catchPreservingLast(isNonCancellableFirestoreError = { it is PostgrestRestException }) { reportStreamError(it) }
         else flowOf(emptyList())
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STREAM_STOP_TIMEOUT_MS), emptyList())
@@ -610,7 +614,7 @@ class SvtMainViewModel(
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STREAM_STOP_TIMEOUT_MS), emptyList())
 
     val studentMessages: StateFlow<List<PrivateMessage>> = isApprovedStudent.flatMapLatest { approved ->
-        if (approved) repository.observeStudentMessages(currentUserId)
+        if (approved) repository.observeStudentMessages(currentUserId, _isMessagingTabActive)
             .catchPreservingLast(isNonCancellableFirestoreError = { it is PostgrestRestException }) {}
         else flowOf(emptyList())
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STREAM_STOP_TIMEOUT_MS), emptyList())
@@ -744,6 +748,7 @@ class SvtMainViewModel(
     override fun onCleared() {
         super.onCleared()
         _sessionEnded.value = true
+        _isMessagingTabActive.value = false
         _lastKnownProfile.value = null
         _lastKnownEnrollment.value = null
         labSearchJob?.cancel()
@@ -751,8 +756,21 @@ class SvtMainViewModel(
         connectivityObserver.stop()
     }
 
+    fun setMessagingTabActive(active: Boolean) {
+        _isMessagingTabActive.value = active
+    }
+
+    fun refreshNotificationsIfNeeded() {
+        val now = System.currentTimeMillis()
+        if (now - lastNotificationRefreshMs >= CacheTtlPolicy.NOTIFICATION_DRAWER_REFRESH_COOLDOWN_MS) {
+            lastNotificationRefreshMs = now
+            repository.forceRefreshTables("student_notifications")
+        }
+    }
+
     fun endSession() {
         _sessionEnded.value = true
+        _isMessagingTabActive.value = false
         _lastKnownProfile.value = null
         _lastKnownEnrollment.value = null
         _optimisticProfile.value = null
@@ -829,13 +847,35 @@ class SvtMainViewModel(
         _streamSyncError.value = null
         viewModelScope.launch {
             SupabaseClientProvider.refreshSession()
+            repository.forceRefreshTables("users")
             _authReloadTick.value += 1
             _profileRetryTrigger.value += 1
         }
     }
 
     fun retryAllStreams() {
+        val now = System.currentTimeMillis()
+        if (now - lastManualStreamRetryMs < CacheTtlPolicy.FORCE_REFRESH_COOLDOWN_MS) {
+            return
+        }
+        lastManualStreamRetryMs = now
         _streamSyncError.value = null
+        repository.forceRefreshTables(
+            "users",
+            "classes",
+            "enrollments",
+            "quizzes",
+            "quiz_attempts",
+            "resources",
+            "video_tracking",
+            "announcements",
+            "private_messages",
+            "glossary_entries",
+            "student_notifications",
+            "class_rosters",
+            "establishments",
+            "app_updates"
+        )
         _streamRetryTrigger.value += 1
         retryProfileLoad()
     }
@@ -1033,15 +1073,6 @@ class SvtMainViewModel(
                         _optimisticEnrollment.value = enrollment
                     }
                 }
-                val cleanRecoveryEmail = resolvedEmail.trim()
-                if (role == "student" &&
-                    cleanRecoveryEmail.isNotBlank() &&
-                    android.util.Patterns.EMAIL_ADDRESS.matcher(cleanRecoveryEmail).matches()
-                ) {
-                    runCatching {
-                        SupabaseClientProvider.updateEmail(cleanRecoveryEmail)
-                    }
-                }
                 onComplete(true)
             } catch (e: CancellationException) {
                 throw e
@@ -1090,7 +1121,11 @@ class SvtMainViewModel(
                     BiometricAuthHelper.updateDisplayNameIfSaved(ctx, currentUserId, effectiveName)
                 }
                 if (!cleanEmail.isNullOrBlank() &&
-                    android.util.Patterns.EMAIL_ADDRESS.matcher(cleanEmail).matches()
+                    android.util.Patterns.EMAIL_ADDRESS.matcher(cleanEmail).matches() &&
+                    !AuthSessionDraft.isSyntheticOrDefaultStudentEmail(
+                        cleanEmail,
+                        currentProfile?.massarNumber.orEmpty()
+                    )
                 ) {
                     val user = SupabaseClientProvider.currentUserOrNull()
                     if (user != null && !cleanEmail.equals(user.email, ignoreCase = true)) {
@@ -1202,6 +1237,7 @@ class SvtMainViewModel(
         viewModelScope.launch {
             try {
                 SupabaseClientProvider.refreshSession()
+                repository.forceRefreshTables("users")
                 _authReloadTick.value += 1
                 _profileRetryTrigger.value += 1
                 _statusMessage.value = uiContext.getString(R.string.teacher_status_refreshed)
@@ -3086,7 +3122,7 @@ class SvtMainViewModel(
 
     companion object {
         private const val TAG = "SvtMainViewModel"
-        private const val STREAM_STOP_TIMEOUT_MS = 30_000L
+        private const val STREAM_STOP_TIMEOUT_MS = 120_000L
 
         fun filterVideoOnlyTrackings(
             trackings: List<VideoTracking>,

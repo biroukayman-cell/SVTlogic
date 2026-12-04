@@ -68,8 +68,8 @@ class AvatarStorageHelperTest {
             avatarUrl = dataUri
         )
         assertNotNull(restoredFromDataUri)
-        assertEquals(200, restoredFromDataUri!!.width)
-        assertEquals(150, restoredFromDataUri.height)
+        assertEquals(128, restoredFromDataUri!!.width)
+        assertEquals(96, restoredFromDataUri.height)
         assertTrue(localFile.exists())
 
         // Even with null avatarUrl later, cached local file resolves cleanly

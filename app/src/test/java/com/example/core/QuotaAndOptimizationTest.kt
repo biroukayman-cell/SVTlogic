@@ -1,6 +1,7 @@
 package com.example.core
 
 import com.example.data.ai.SvtAiRepository
+import com.example.data.model.SvtTimestamp
 import com.example.data.model.VideoTracking
 import com.example.data.repository.SvtRepository
 import org.junit.Assert.assertEquals
@@ -194,5 +195,105 @@ class QuotaAndOptimizationTest {
                 newlyCompleted.copy(maxPositionSeconds = 100L, watchedPercentage = 100.0)
             )
         )
+    }
+
+    @Test
+    fun rowVersionHeader_normalizesPostgresAndKotlinTimestampTokens() {
+        val parsed = SvtTimestamp.parseOrNull("2026-12-04T10:15:30.123Z")
+        val header = RowVersionHeader(
+            id = "row_1",
+            updatedAt = "2026-12-04T10:15:30.123456+00:00"
+        )
+        assertEquals(
+            RowVersionHeader.buildItemToken(updatedAt = parsed),
+            header.versionToken()
+        )
+
+        val msgHeader = RowVersionHeader(
+            id = "msg_1",
+            createdAt = "2026-12-04T10:15:30.500+00:00",
+            isRead = true
+        )
+        assertEquals(
+            RowVersionHeader.buildItemToken(
+                createdAt = SvtTimestamp.parseOrNull("2026-12-04T10:15:30.500Z"),
+                isRead = true
+            ),
+            msgHeader.versionToken()
+        )
+    }
+
+    @Test
+    fun deltaSyncPlanner_plansOnlyChangedAddedAndDeletedRows() {
+        val ts1 = SvtTimestamp.parseOrNull("2026-12-01T08:00:00.000Z")
+        val ts2 = SvtTimestamp.parseOrNull("2026-12-01T09:00:00.000Z")
+        val ts3 = SvtTimestamp.parseOrNull("2026-12-01T10:00:00.000Z")
+
+        val cached = mapOf(
+            "a" to RowVersionHeader.buildItemToken(updatedAt = ts1),
+            "b" to RowVersionHeader.buildItemToken(updatedAt = ts2),
+            "c" to RowVersionHeader.buildItemToken(updatedAt = ts3)
+        )
+        val headersUnchanged = listOf(
+            RowVersionHeader(id = "a", updatedAt = "2026-12-01T08:00:00.000+00:00"),
+            RowVersionHeader(id = "b", updatedAt = "2026-12-01T09:00:00.000+00:00"),
+            RowVersionHeader(id = "c", updatedAt = "2026-12-01T10:00:00.000+00:00")
+        )
+        val noChangesPlan = DeltaSyncPlanner.plan(cached, headersUnchanged)
+        assertFalse(noChangesPlan.hasRemoteChanges)
+        assertTrue(noChangesPlan.idsToFetch.isEmpty())
+        assertTrue(noChangesPlan.deletedIds.isEmpty())
+
+        val headersChanged = listOf(
+            RowVersionHeader(id = "a", updatedAt = "2026-12-01T08:00:00.000+00:00"),
+            RowVersionHeader(id = "b", updatedAt = "2026-12-01T11:30:00.000+00:00"),
+            RowVersionHeader(id = "d", updatedAt = "2026-12-01T12:00:00.000+00:00")
+        )
+        val changedPlan = DeltaSyncPlanner.plan(cached, headersChanged)
+        assertTrue(changedPlan.hasRemoteChanges)
+        assertEquals(listOf("b", "d"), changedPlan.idsToFetch)
+        assertEquals(setOf("c"), changedPlan.deletedIds)
+
+        val merged = DeltaSyncPlanner.mergeDelta(
+            cachedItems = listOf("a" to 1, "b" to 2, "c" to 3),
+            fetchedItems = listOf("b" to 20, "d" to 40),
+            deletedIds = changedPlan.deletedIds,
+            idSelector = { it.first }
+        )
+        assertEquals(listOf("a" to 1, "b" to 20, "d" to 40), merged)
+    }
+
+    @Test
+    fun cacheTtlPolicy_enforcesFreshnessInvalidationAndManualForce() {
+        val t0 = 1_000_000L
+        assertTrue(CacheTtlPolicy.isFresh(t0, t0 + 1_000L, CacheTtlPolicy.TTL_STUDENT_STATIC_CATALOG_MS))
+        assertFalse(CacheTtlPolicy.isFresh(t0, t0 + CacheTtlPolicy.TTL_STUDENT_STATIC_CATALOG_MS, CacheTtlPolicy.TTL_STUDENT_STATIC_CATALOG_MS))
+        assertFalse(CacheTtlPolicy.isFresh(t0, t0 + 1_000L, CacheTtlPolicy.TTL_PENDING_STATE_MS))
+        assertFalse(CacheTtlPolicy.isFresh(t0, t0 + 1_000L, CacheTtlPolicy.TTL_STUDENT_USER_DATA_MS, lastInvalidatedAtMs = t0 + 500L))
+        assertFalse(CacheTtlPolicy.isFresh(t0, t0 + 1_000L, CacheTtlPolicy.TTL_STUDENT_USER_DATA_MS, forceRefresh = true))
+    }
+
+    @Test
+    fun quotaBackoffGuard_blocksDuringCooldownAndResetsCleanly() {
+        val guard = QuotaBackoffGuard(defaultCooldownMs = 90_000L)
+        assertFalse(guard.isBlocked(nowMs = 1_000L))
+        guard.tripCooldown(nowMs = 1_000L)
+        assertTrue(guard.isBlocked(nowMs = 1_000L))
+        assertTrue(guard.isBlocked(nowMs = 90_999L))
+        assertFalse(guard.isBlocked(nowMs = 91_000L))
+
+        guard.tripCooldown(nowMs = 100_000L)
+        assertTrue(guard.isBlocked(nowMs = 101_000L))
+        guard.reset()
+        assertFalse(guard.isBlocked(nowMs = 101_000L))
+    }
+
+    @Test
+    fun authSessionDraft_identifiesSyntheticAndDefaultTaalimEmails() {
+        assertTrue(AuthSessionDraft.isSyntheticOrDefaultStudentEmail(null, "K123456"))
+        assertTrue(AuthSessionDraft.isSyntheticOrDefaultStudentEmail("", "K123456"))
+        assertTrue(AuthSessionDraft.isSyntheticOrDefaultStudentEmail("massar.k123456@student.bioterre.svt", "K123456"))
+        assertTrue(AuthSessionDraft.isSyntheticOrDefaultStudentEmail("k123456@taalim.ma", "K123456"))
+        assertFalse(AuthSessionDraft.isSyntheticOrDefaultStudentEmail("eleve.svt@gmail.com", "K123456"))
     }
 }

@@ -93,6 +93,15 @@ object AuthSessionDraft {
         return "${clean.lowercase(Locale.US)}@taalim.ma"
     }
 
+    fun isSyntheticOrDefaultStudentEmail(email: String?, massar: String = ""): Boolean {
+        val clean = email?.trim()?.lowercase(Locale.US).orEmpty()
+        if (clean.isEmpty()) return true
+        if (clean.endsWith("@student.bioterre.svt")) return true
+        val defaultTaalim = defaultStudentTaalimEmail(massar)
+        if (defaultTaalim.isNotEmpty() && clean == defaultTaalim) return true
+        return false
+    }
+
     fun generateProvisionalPassword(length: Int = 8): String {
         val sb = StringBuilder("Svt")
         val remaining = (length - 3).coerceAtLeast(5)

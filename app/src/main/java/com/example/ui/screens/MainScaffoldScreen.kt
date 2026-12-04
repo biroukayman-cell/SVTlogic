@@ -63,6 +63,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -163,6 +164,12 @@ fun MainDashboardScreen(
     fun selectTab(tab: SvtTab) {
         fallbackTab = tab
         onSelectTabName(tab.name)
+    }
+    DisposableEffect(currentTab) {
+        viewModel.setMessagingTabActive(currentTab == SvtTab.MESSAGING)
+        onDispose {
+            viewModel.setMessagingTabActive(false)
+        }
     }
     var showNotificationsSheet by remember { mutableStateOf(false) }
     var showClassMenu by remember { mutableStateOf(false) }
@@ -367,7 +374,10 @@ fun MainDashboardScreen(
                         )
                         if (!isTeacher) {
                             IconButton(
-                                onClick = { showNotificationsSheet = true },
+                                onClick = {
+                                    viewModel.refreshNotificationsIfNeeded()
+                                    showNotificationsSheet = true
+                                },
                                 modifier = Modifier.testTag("notifications_bell_button")
                             ) {
                                 BadgedBox(

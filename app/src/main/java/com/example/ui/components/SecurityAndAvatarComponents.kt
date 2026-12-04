@@ -71,6 +71,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogWindowProvider
 import coil.compose.AsyncImage
+import coil.request.CachePolicy
+import coil.request.ImageRequest
 import com.example.R
 import com.example.core.AvatarStorageHelper
 import com.example.core.BiometricAuthHelper
@@ -122,8 +124,15 @@ fun ProfileAvatarImage(
         }
 
         AvatarStorageHelper.isRemoteHttpUrl(avatarUrl) -> {
+            val imageRequest = remember(avatarUrl, context) {
+                ImageRequest.Builder(context)
+                    .data(avatarUrl)
+                    .diskCachePolicy(CachePolicy.ENABLED)
+                    .memoryCachePolicy(CachePolicy.ENABLED)
+                    .build()
+            }
             AsyncImage(
-                model = avatarUrl,
+                model = imageRequest,
                 contentDescription = fullName,
                 contentScale = ContentScale.Crop,
                 modifier = modifier
@@ -182,8 +191,16 @@ fun QuizQuestionImageBanner(
                 )
             }
             AvatarStorageHelper.isRemoteHttpUrl(imageUrl) -> {
+                val context = LocalContext.current
+                val imageRequest = remember(imageUrl, context) {
+                    ImageRequest.Builder(context)
+                        .data(imageUrl)
+                        .diskCachePolicy(CachePolicy.ENABLED)
+                        .memoryCachePolicy(CachePolicy.ENABLED)
+                        .build()
+                }
                 AsyncImage(
-                    model = imageUrl,
+                    model = imageRequest,
                     contentDescription = contentDescription,
                     contentScale = ContentScale.Fit,
                     modifier = Modifier

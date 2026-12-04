@@ -18,9 +18,10 @@ import kotlin.math.roundToInt
 
 object AvatarStorageHelper {
     private const val AVATARS_DIR = "avatars"
-    private const val MAX_DIMENSION_PX = 200
-    private const val MAX_JPEG_BYTES = 110_000
+    private const val MAX_DIMENSION_PX = 128
+    private const val MAX_AVATAR_BYTES = 24_000
     private const val DATA_URI_PREFIX = "data:image/jpeg;base64,"
+    private const val WEBP_DATA_URI_PREFIX = "data:image/webp;base64,"
 
     fun isDataUri(value: String?): Boolean {
         return !value.isNullOrBlank() &&
@@ -46,6 +47,11 @@ object AvatarStorageHelper {
     fun encodeJpegBytesToDataUri(jpegBytes: ByteArray): String {
         val encoded = Base64.encodeToString(jpegBytes, Base64.NO_WRAP)
         return "$DATA_URI_PREFIX$encoded"
+    }
+
+    fun encodeWebpBytesToDataUri(webpBytes: ByteArray): String {
+        val encoded = Base64.encodeToString(webpBytes, Base64.NO_WRAP)
+        return "$WEBP_DATA_URI_PREFIX$encoded"
     }
 
     fun localAvatarFile(context: Context, userId: String): File {
@@ -143,7 +149,7 @@ object AvatarStorageHelper {
                 rawBitmap.recycle()
             }
 
-            val compressedBytes = compressWithinLimit(scaledBitmap, MAX_JPEG_BYTES)
+            val compressedBytes = compressWithinLimit(scaledBitmap, MAX_AVATAR_BYTES)
             scaledBitmap.recycle()
 
             val localFile = localAvatarFile(context.applicationContext, userId)
@@ -152,7 +158,7 @@ object AvatarStorageHelper {
                 fos.flush()
             }
 
-            encodeJpegBytesToDataUri(compressedBytes)
+            encodeWebpBytesToDataUri(compressedBytes)
         }
     }
 
@@ -163,8 +169,8 @@ object AvatarStorageHelper {
         runCatching {
             val primaryResolver = context.contentResolver
             val appResolver = context.applicationContext.contentResolver
-            val maxQuestionDim = 640
-            val maxQuestionBytes = 75_000
+            val maxQuestionDim = 512
+            val maxQuestionBytes = 32_000
 
             val imageBytes = readUriBytes(primaryResolver, sourceUri)
                 ?: readUriBytes(appResolver, sourceUri)
@@ -194,7 +200,7 @@ object AvatarStorageHelper {
             }
             val compressedBytes = compressWithinLimit(scaledBitmap, maxQuestionBytes)
             scaledBitmap.recycle()
-            encodeJpegBytesToDataUri(compressedBytes)
+            encodeWebpBytesToDataUri(compressedBytes)
         }
     }
 
@@ -246,12 +252,18 @@ object AvatarStorageHelper {
 
     private fun compressWithinLimit(bitmap: Bitmap, maxBytes: Int): ByteArray {
         val out = ByteArrayOutputStream()
-        var quality = 82
-        while (quality >= 40) {
+        val webpFormat = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            Bitmap.CompressFormat.WEBP_LOSSY
+        } else {
+            @Suppress("DEPRECATION")
+            Bitmap.CompressFormat.WEBP
+        }
+        var quality = 78
+        while (quality >= 30) {
             out.reset()
-            bitmap.compress(Bitmap.CompressFormat.JPEG, quality, out)
+            bitmap.compress(webpFormat, quality, out)
             if (out.size() <= maxBytes) break
-            quality -= 10
+            quality -= 12
         }
         return out.toByteArray()
     }

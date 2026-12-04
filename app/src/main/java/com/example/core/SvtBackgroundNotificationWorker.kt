@@ -16,8 +16,10 @@ import com.example.data.model.Enrollment
 import com.example.data.model.PrivateMessage
 import com.example.data.model.StudentNotification
 import com.example.data.model.UserProfile
+import com.example.data.offline.LocalSyncCacheStore
 import io.github.jan.supabase.postgrest.from
 import io.github.jan.supabase.postgrest.postgrest
+import io.github.jan.supabase.postgrest.query.Columns
 import kotlinx.coroutines.CancellationException
 import java.util.concurrent.TimeUnit
 
@@ -37,23 +39,28 @@ class SvtBackgroundNotificationWorker(
 
         return try {
             val postgrest = SupabaseClientProvider.client.postgrest
-            val userProfile = postgrest.from("users")
-                .select {
-                    filter {
-                        eq("id", uid)
+            val syncCache = LocalSyncCacheStore(context)
+            val cachedRoleStatus = syncCache.getCachedUserRoleStatus(uid)
+            val (role, teacherStatus) = if (cachedRoleStatus != null && cachedRoleStatus.first == "student") {
+                cachedRoleStatus
+            } else {
+                val userProfile = postgrest.from("users")
+                    .select(Columns.list("id", "role", "status")) {
+                        filter {
+                            eq("id", uid)
+                        }
+                        limit(1)
                     }
-                    limit(1)
-                }
-                .decodeList<UserProfile>()
-                .firstOrNull() ?: return Result.success()
-
-            val role = userProfile.role
-            val teacherStatus = userProfile.teacherStatus
+                    .decodeList<UserProfile>()
+                    .firstOrNull() ?: return Result.success()
+                syncCache.saveCachedUserRoleStatus(uid, userProfile.role, userProfile.teacherStatus)
+                userProfile.role to userProfile.teacherStatus
+            }
             val seenStore = SeenBackgroundNotifStore(context, uid)
 
             if (role == "student") {
                 val unreadNotifs = postgrest.from("student_notifications")
-                    .select {
+                    .select(Columns.list("id", "title", "body")) {
                         filter {
                             eq("student_id", uid)
                             eq("is_read", false)
@@ -89,7 +96,7 @@ class SvtBackgroundNotificationWorker(
                     SupabaseClientProvider.isCurrentEmailVerified()
                 if (teacherStatus == "approved" || isVerifiedAdmin) {
                     val unreadMsgs = postgrest.from("private_messages")
-                        .select {
+                        .select(Columns.list("id", "student_name", "sender_role", "content")) {
                             filter {
                                 eq("teacher_id", uid)
                                 eq("is_read", false)
@@ -119,7 +126,7 @@ class SvtBackgroundNotificationWorker(
                     }
 
                     val pendingEnrolls = postgrest.from("enrollments")
-                        .select {
+                        .select(Columns.list("id")) {
                             filter {
                                 eq("teacher_id", uid)
                                 eq("status", "pending")
@@ -142,7 +149,7 @@ class SvtBackgroundNotificationWorker(
 
                 if (isVerifiedAdmin) {
                     val pendingTeachers = postgrest.from("users")
-                        .select {
+                        .select(Columns.list("id")) {
                             filter {
                                 eq("role", "teacher")
                                 eq("status", "pending")
@@ -179,7 +186,7 @@ class SvtBackgroundNotificationWorker(
 
     companion object {
         private const val TAG = "SvtBgNotifWorker"
-        private const val WORKER_QUERY_LIMIT = 25L
+        private const val WORKER_QUERY_LIMIT = 15L
         const val OWNER_ADMIN_EMAIL = "biroukayman@gmail.com"
 
         internal fun shouldRetryWorkerException(error: Throwable, runAttemptCount: Int): Boolean {
@@ -242,7 +249,7 @@ object NotificationSyncScheduler {
     private const val ONESHOT_WORK_NAME = "bioterre_bg_notifications_immediate"
     private const val SYNC_META_PREFS = "bioterre_bg_sync_meta"
     private const val KEY_LAST_LEAVE_CHECK_MS = "last_leave_check_ms"
-    internal const val LEAVE_CHECK_COOLDOWN_MS = 10L * 60L * 1000L
+    internal const val LEAVE_CHECK_COOLDOWN_MS = 2L * 60L * 60L * 1000L
 
     internal fun shouldScheduleLeaveCheck(
         nowMs: Long,
@@ -255,9 +262,10 @@ object NotificationSyncScheduler {
     fun schedulePeriodicSync(context: Context) {
         val constraints = Constraints.Builder()
             .setRequiredNetworkType(NetworkType.CONNECTED)
+            .setRequiresBatteryNotLow(true)
             .build()
         val request = PeriodicWorkRequestBuilder<SvtBackgroundNotificationWorker>(
-            60, TimeUnit.MINUTES
+            240, TimeUnit.MINUTES
         )
             .setConstraints(constraints)
             .build()
@@ -280,6 +288,7 @@ object NotificationSyncScheduler {
 
         val constraints = Constraints.Builder()
             .setRequiredNetworkType(NetworkType.CONNECTED)
+            .setRequiresBatteryNotLow(true)
             .build()
         val request = OneTimeWorkRequestBuilder<SvtBackgroundNotificationWorker>()
             .setConstraints(constraints)
