@@ -27,9 +27,11 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -40,6 +42,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AddLocationAlt
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.BarChart
 import androidx.compose.material.icons.filled.Check
@@ -60,6 +63,7 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.Timer
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.AlertDialogDefaults
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -99,14 +103,18 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.example.R
 import com.example.core.AppLanguage
 import com.example.core.AvatarStorageHelper
+import com.example.core.DiagramExerciseLogic
 import com.example.core.ExternalAiParsedQuiz
 import com.example.core.ExternalAiQuizHelper
 import com.example.core.QrCodeUtils
 import com.example.core.TeacherAnalyticsLogic
 import com.example.data.ai.GeneratedQuizDraft
+import com.example.data.model.DiagramTargetZone
 import com.example.data.model.Enrollment
 import com.example.data.model.Quiz
 import com.example.data.model.QuizAttempt
@@ -114,6 +122,10 @@ import com.example.data.model.QuizQuestion
 import com.example.data.model.RosterStudent
 import com.example.data.model.SvtClass
 import com.example.data.svt.SvtKnowledgeCatalog
+import com.example.ui.components.CreateDiagramExerciseDialog
+import com.example.ui.components.DiagramCorrectionPreview
+import com.example.ui.components.DiagramZoneEditorCanvas
+import com.example.ui.components.InteractiveDiagramQuestionPlayer
 import com.example.ui.components.QuestionSuccessRatioBar
 import com.example.ui.components.QuizQuestionImageBanner
 import com.example.ui.components.StudentQuizAnswersReviewDialog
@@ -161,6 +173,7 @@ fun ExercisesTab(
         selectedAnswers: List<Int>,
         perQuestionSeconds: List<Long>,
         totalSeconds: Long,
+        diagramAnswers: Map<Int, Map<String, String>>,
         onDone: (QuizAttempt) -> Unit
     ) -> Unit,
     onDeleteQuiz: (Quiz) -> Unit = {},
@@ -174,6 +187,7 @@ fun ExercisesTab(
     var attemptQuizId by rememberSaveable { mutableStateOf<String?>(null) }
     var justSubmittedAttempt by remember { mutableStateOf<QuizAttempt?>(null) }
     var showCreateQuizDialog by rememberSaveable { mutableStateOf(false) }
+    var showCreateDiagramDialog by rememberSaveable { mutableStateOf(false) }
     var preFilledManualChapter by rememberSaveable { mutableStateOf("") }
     var preFilledDraft by remember { mutableStateOf<GeneratedQuizDraft?>(null) }
     var preFilledTargetClassIds by remember { mutableStateOf<Set<String>>(emptySet()) }
@@ -243,6 +257,14 @@ fun ExercisesTab(
                             Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(6.dp))
                             Text(stringResource(id = R.string.quiz_create))
+                        }
+                        FilledTonalButton(
+                            onClick = { showCreateDiagramDialog = true },
+                            modifier = Modifier.testTag("create_diagram_quiz_button")
+                        ) {
+                            Icon(Icons.Filled.AddLocationAlt, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(stringResource(id = R.string.diagram_create_btn))
                         }
                         OutlinedButton(
                             onClick = {
@@ -448,7 +470,7 @@ fun ExercisesTab(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(
-                                    text = "${quiz.questions.size} QCM",
+                                    text = quizSummaryBadgeText(quiz),
                                     style = MaterialTheme.typography.labelMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -490,7 +512,7 @@ fun ExercisesTab(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(
-                                    text = "${quiz.questions.size} QCM",
+                                    text = quizSummaryBadgeText(quiz),
                                     style = MaterialTheme.typography.labelMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -561,12 +583,12 @@ fun ExercisesTab(
             isGuestMode = isGuestMode,
             onGuestBlocked = onGuestBlocked,
             onDismiss = { activeQuizId = null },
-            onComplete = { answers, perQuestionSecs, totalSecs ->
+            onComplete = { answers, perQuestionSecs, totalSecs, diagramAnswers ->
                 activeQuizId = null
                 if (isGuestMode) {
                     onGuestBlocked()
                 } else {
-                    onSubmitAttempt(quiz, answers, perQuestionSecs, totalSecs) { savedAttempt ->
+                    onSubmitAttempt(quiz, answers, perQuestionSecs, totalSecs, diagramAnswers) { savedAttempt ->
                         attemptQuizId = savedAttempt.quizId
                         justSubmittedAttempt = savedAttempt
                     }
@@ -691,6 +713,32 @@ fun ExercisesTab(
             }
         )
     }
+
+    if (showCreateDiagramDialog && teacherClasses.isNotEmpty()) {
+        CreateDiagramExerciseDialog(
+            teacherClasses = teacherClasses,
+            defaultClassId = selectedClassId,
+            onPublish = { targetClassIds, title, desc, chapter, questions, isDownloadable ->
+                onPublishQuiz(targetClassIds, title, desc, chapter, questions, isDownloadable)
+                showCreateDiagramDialog = false
+            },
+            onDismiss = { showCreateDiagramDialog = false }
+        )
+    }
+}
+
+@Composable
+private fun quizSummaryBadgeText(quiz: Quiz): String {
+    val breakdown = remember(quiz.questions) {
+        DiagramExerciseLogic.analyzeQuizTypes(quiz.questions)
+    }
+    return when {
+        breakdown.diagramCount > 0 && breakdown.mcqCount == 0 ->
+            stringResource(id = R.string.diagram_card_badge, breakdown.totalDiagramZones)
+        breakdown.diagramCount > 0 ->
+            stringResource(id = R.string.diagram_mixed_badge, breakdown.mcqCount, breakdown.diagramCount)
+        else -> "${quiz.questions.size} ${stringResource(id = R.string.quiz_type_mcq)}"
+    }
 }
 
 @Composable
@@ -699,12 +747,20 @@ private fun TimedQuizPlayerDialog(
     isGuestMode: Boolean = false,
     onGuestBlocked: () -> Unit = {},
     onDismiss: () -> Unit,
-    onComplete: (selectedAnswers: List<Int>, perQuestionSeconds: List<Long>, totalSeconds: Long) -> Unit
+    onComplete: (
+        selectedAnswers: List<Int>,
+        perQuestionSeconds: List<Long>,
+        totalSeconds: Long,
+        diagramAnswers: Map<Int, Map<String, String>>
+    ) -> Unit
 ) {
     val questions = quiz.questions
     var currentIndex by rememberSaveable(quiz.id) { mutableIntStateOf(0) }
     var selectedArray by rememberSaveable(quiz.id) { mutableStateOf(IntArray(questions.size) { -1 }) }
     var perQuestionArray by rememberSaveable(quiz.id) { mutableStateOf(LongArray(questions.size) { 0L }) }
+    var diagramAnswersMap by remember(quiz.id) {
+        mutableStateOf<Map<Int, Map<String, String>>>(emptyMap())
+    }
     var totalSeconds by rememberSaveable(quiz.id) { mutableLongStateOf(0L) }
     var questionElapsedMillis by remember(quiz.id, currentIndex) {
         mutableLongStateOf(perQuestionArray.getOrElse(currentIndex) { 0L } * 1000L)
@@ -751,202 +807,245 @@ private fun TimedQuizPlayerDialog(
         label = "quiz_timer_color"
     )
 
-    AlertDialog(
+    Dialog(
         onDismissRequest = onDismiss,
-        title = {
-            com.example.ui.components.SecureDialogWindowEffect()
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = stringResource(id = R.string.quiz_question_progress, currentIndex + 1, questions.size),
-                        style = MaterialTheme.typography.titleMedium
-                    )
-                    IconButton(onClick = onDismiss) {
-                        Icon(Icons.Filled.Close, contentDescription = stringResource(id = R.string.cancel))
-                    }
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Surface(
-                        color = MaterialTheme.colorScheme.secondaryContainer,
-                        shape = RoundedCornerShape(10.dp)
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        com.example.ui.components.SecureDialogWindowEffect()
+        Surface(
+            shape = RoundedCornerShape(24.dp),
+            color = AlertDialogDefaults.containerColor,
+            tonalElevation = AlertDialogDefaults.TonalElevation,
+            modifier = Modifier
+                .fillMaxWidth(0.94f)
+                .widthIn(max = 600.dp)
+                .heightIn(max = 780.dp)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        Text(
+                            text = stringResource(id = R.string.quiz_question_progress, currentIndex + 1, questions.size),
+                            style = MaterialTheme.typography.titleMedium
+                        )
+                        IconButton(onClick = onDismiss) {
+                            Icon(Icons.Filled.Close, contentDescription = stringResource(id = R.string.cancel))
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.secondaryContainer,
+                            shape = RoundedCornerShape(10.dp)
                         ) {
-                            Icon(Icons.Filled.Timer, contentDescription = null, modifier = Modifier.size(14.dp))
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(Icons.Filled.Timer, contentDescription = null, modifier = Modifier.size(14.dp))
+                                Text(
+                                    text = stringResource(
+                                        id = R.string.quiz_timer_question,
+                                        formatDuration(perQuestionArray.getOrElse(currentIndex) { 0L })
+                                    ),
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                            }
+                        }
+                        Surface(
+                            color = MaterialTheme.colorScheme.primaryContainer,
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
                             Text(
-                                text = stringResource(
-                                    id = R.string.quiz_timer_question,
-                                    formatDuration(perQuestionArray.getOrElse(currentIndex) { 0L })
-                                ),
-                                style = MaterialTheme.typography.labelSmall
+                                text = stringResource(id = R.string.quiz_timer_total, formatDuration(totalSeconds)),
+                                style = MaterialTheme.typography.labelSmall,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                             )
                         }
                     }
-                    Surface(
-                        color = MaterialTheme.colorScheme.primaryContainer,
-                        shape = RoundedCornerShape(10.dp)
-                    ) {
-                        Text(
-                            text = stringResource(id = R.string.quiz_timer_total, formatDuration(totalSeconds)),
-                            style = MaterialTheme.typography.labelSmall,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                        )
-                    }
-                }
-                LinearProgressIndicator(
-                    progress = { animatedQuestionProgress },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(6.dp)
-                        .clip(RoundedCornerShape(4.dp))
-                )
-                LinearProgressIndicator(
-                    progress = { animatedTimerProgress },
-                    color = timerBarColor,
-                    trackColor = timerBarColor.copy(alpha = 0.18f),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(4.dp)
-                        .clip(RoundedCornerShape(4.dp))
-                        .testTag("quiz_timer_pace_bar")
-                )
-            }
-        },
-        text = {
-            AnimatedContent(
-                targetState = currentIndex,
-                transitionSpec = {
-                    val forward = targetState >= initialState
-                    (slideInHorizontally(animationSpec = tween(280)) { w -> if (forward) w / 2 else -w / 2 } +
-                        fadeIn(animationSpec = tween(260))) togetherWith
-                        (slideOutHorizontally(animationSpec = tween(220)) { w -> if (forward) -w / 2 else w / 2 } +
-                            fadeOut(animationSpec = tween(200)))
-                },
-                label = "quiz_question_transition"
-            ) { animatedIdx ->
-                val displayQ = questions.getOrNull(animatedIdx) ?: currentQ
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    if (displayQ.imageUrl.isNotBlank()) {
-                        QuizQuestionImageBanner(
-                            imageUrl = displayQ.imageUrl,
-                            contentDescription = stringResource(id = R.string.quiz_question_image_desc),
-                            modifier = Modifier.testTag("quiz_question_image_$animatedIdx")
-                        )
-                    }
-                    Text(
-                        text = displayQ.questionText,
-                        style = MaterialTheme.typography.titleMedium
+                    LinearProgressIndicator(
+                        progress = { animatedQuestionProgress },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(6.dp)
+                            .clip(RoundedCornerShape(4.dp))
                     )
-                    displayQ.options.forEachIndexed { optIdx, optionText ->
-                        val isSelected = selectedArray.getOrElse(animatedIdx) { -1 } == optIdx
-                        Surface(
-                            shape = MaterialTheme.shapes.medium,
-                            color = if (isSelected) MaterialTheme.colorScheme.primaryContainer
-                            else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(MaterialTheme.shapes.medium)
-                                .border(
-                                    width = if (isSelected) 1.5.dp else 0.dp,
-                                    color = if (isSelected) MaterialTheme.colorScheme.primary else Color.Transparent,
-                                    shape = MaterialTheme.shapes.medium
+                    LinearProgressIndicator(
+                        progress = { animatedTimerProgress },
+                        color = timerBarColor,
+                        trackColor = timerBarColor.copy(alpha = 0.18f),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(4.dp)
+                            .clip(RoundedCornerShape(4.dp))
+                            .testTag("quiz_timer_pace_bar")
+                    )
+                }
+
+                AnimatedContent(
+                    targetState = currentIndex,
+                    transitionSpec = {
+                        val forward = targetState >= initialState
+                        (slideInHorizontally(animationSpec = tween(280)) { w -> if (forward) w / 2 else -w / 2 } +
+                            fadeIn(animationSpec = tween(260))) togetherWith
+                            (slideOutHorizontally(animationSpec = tween(220)) { w -> if (forward) -w / 2 else w / 2 } +
+                                fadeOut(animationSpec = tween(200)))
+                    },
+                    modifier = Modifier.weight(1f, fill = false),
+                    label = "quiz_question_transition"
+                ) { animatedIdx ->
+                    val displayQ = questions.getOrNull(animatedIdx) ?: currentQ
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        if (displayQ.isDiagramQuestion) {
+                            InteractiveDiagramQuestionPlayer(
+                                quizId = quiz.id,
+                                questionIndex = animatedIdx,
+                                question = displayQ,
+                                placements = diagramAnswersMap[animatedIdx].orEmpty(),
+                                isGuestMode = isGuestMode,
+                                onGuestBlocked = onGuestBlocked,
+                                onAssignPlacement = { zoneId, label ->
+                                    val updated = diagramAnswersMap[animatedIdx].orEmpty().toMutableMap()
+                                    if (label.isNullOrBlank()) updated.remove(zoneId)
+                                    else updated[zoneId] = label
+                                    diagramAnswersMap = diagramAnswersMap + (animatedIdx to updated)
+                                }
+                            )
+                        } else {
+                            if (displayQ.imageUrl.isNotBlank()) {
+                                QuizQuestionImageBanner(
+                                    imageUrl = displayQ.imageUrl,
+                                    contentDescription = stringResource(id = R.string.quiz_question_image_desc),
+                                    modifier = Modifier.testTag("quiz_question_image_$animatedIdx")
                                 )
-                                .clickable {
-                                    if (isGuestMode) {
-                                        onGuestBlocked()
-                                    } else {
-                                        val copy = selectedArray.copyOf()
-                                        copy[animatedIdx] = optIdx
-                                        selectedArray = copy
+                            }
+                            Text(
+                                text = displayQ.questionText,
+                                style = MaterialTheme.typography.titleMedium
+                            )
+                            displayQ.options.forEachIndexed { optIdx, optionText ->
+                                val isSelected = selectedArray.getOrElse(animatedIdx) { -1 } == optIdx
+                                Surface(
+                                    shape = MaterialTheme.shapes.medium,
+                                    color = if (isSelected) MaterialTheme.colorScheme.primaryContainer
+                                    else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(MaterialTheme.shapes.medium)
+                                        .border(
+                                            width = if (isSelected) 1.5.dp else 0.dp,
+                                            color = if (isSelected) MaterialTheme.colorScheme.primary else Color.Transparent,
+                                            shape = MaterialTheme.shapes.medium
+                                        )
+                                        .clickable {
+                                            if (isGuestMode) {
+                                                onGuestBlocked()
+                                            } else {
+                                                val copy = selectedArray.copyOf()
+                                                copy[animatedIdx] = optIdx
+                                                selectedArray = copy
+                                            }
+                                        }
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(12.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        RadioButton(
+                                            selected = isSelected,
+                                            onClick = {
+                                                if (isGuestMode) {
+                                                    onGuestBlocked()
+                                                } else {
+                                                    val copy = selectedArray.copyOf()
+                                                    copy[animatedIdx] = optIdx
+                                                    selectedArray = copy
+                                                }
+                                            }
+                                        )
+                                        Text(
+                                            text = optionText,
+                                            style = MaterialTheme.typography.bodyMedium
+                                        )
                                     }
                                 }
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(12.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                RadioButton(
-                                    selected = isSelected,
-                                    onClick = {
-                                        if (isGuestMode) {
-                                            onGuestBlocked()
-                                        } else {
-                                            val copy = selectedArray.copyOf()
-                                            copy[animatedIdx] = optIdx
-                                            selectedArray = copy
-                                        }
-                                    }
-                                )
-                                Text(
-                                    text = optionText,
-                                    style = MaterialTheme.typography.bodyMedium
-                                )
                             }
                         }
                     }
                 }
-            }
-        },
-        confirmButton = {
-            val hasSelection = selectedArray.getOrElse(currentIndex) { -1 } != -1
-            if (currentIndex < questions.lastIndex) {
-                Button(
-                    onClick = { currentIndex += 1 },
-                    enabled = isGuestMode || hasSelection
+
+                val hasSelection = DiagramExerciseLogic.isQuestionCompleteForNavigation(
+                    question = currentQ,
+                    selectedOptionIndex = selectedArray.getOrElse(currentIndex) { -1 },
+                    diagramPlacements = diagramAnswersMap[currentIndex].orEmpty()
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(stringResource(id = R.string.quiz_next))
-                }
-            } else {
-                Button(
-                    onClick = {
-                        if (isGuestMode) {
-                            onDismiss()
-                            onGuestBlocked()
-                        } else {
-                            onComplete(
-                                selectedArray.toList(),
-                                perQuestionArray.toList(),
-                                totalSeconds
-                            )
+                    if (currentIndex > 0) {
+                        TextButton(
+                            onClick = { currentIndex -= 1 },
+                            modifier = Modifier.testTag("quiz_previous_button")
+                        ) {
+                            Text(stringResource(id = R.string.quiz_previous))
                         }
-                    },
-                    enabled = isGuestMode || hasSelection
-                ) {
-                    Text(stringResource(id = R.string.quiz_finish))
-                }
-            }
-        },
-        dismissButton = {
-            if (currentIndex > 0) {
-                TextButton(
-                    onClick = { currentIndex -= 1 },
-                    modifier = Modifier.testTag("quiz_previous_button")
-                ) {
-                    Text(stringResource(id = R.string.quiz_previous))
-                }
-            } else {
-                TextButton(onClick = onDismiss) {
-                    Text(stringResource(id = R.string.cancel))
+                    } else {
+                        TextButton(onClick = onDismiss) {
+                            Text(stringResource(id = R.string.cancel))
+                        }
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    if (currentIndex < questions.lastIndex) {
+                        Button(
+                            onClick = { currentIndex += 1 },
+                            enabled = isGuestMode || hasSelection
+                        ) {
+                            Text(stringResource(id = R.string.quiz_next))
+                        }
+                    } else {
+                        Button(
+                            onClick = {
+                                if (isGuestMode) {
+                                    onDismiss()
+                                    onGuestBlocked()
+                                } else {
+                                    onComplete(
+                                        selectedArray.toList(),
+                                        perQuestionArray.toList(),
+                                        totalSeconds,
+                                        diagramAnswersMap
+                                    )
+                                }
+                            },
+                            enabled = isGuestMode || hasSelection
+                        ) {
+                            Text(stringResource(id = R.string.quiz_finish))
+                        }
+                    }
                 }
             }
         }
-    )
+    }
 }
 
 @Composable
@@ -1024,19 +1123,27 @@ private fun QuizResultDetailDialog(
                                 )
                             }
                             if (q != null) {
-                                if (q.imageUrl.isNotBlank()) {
-                                    QuizQuestionImageBanner(
-                                        imageUrl = q.imageUrl,
-                                        contentDescription = stringResource(id = R.string.quiz_question_image_desc),
-                                        modifier = Modifier.padding(vertical = 4.dp)
+                                if (q.isDiagramQuestion) {
+                                    Text(q.questionText, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                                    DiagramCorrectionPreview(
+                                        question = q,
+                                        placements = rec.zonePlacements
                                     )
-                                }
-                                Text(q.questionText, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
-                                val chosen = q.options.getOrNull(rec.selectedIndex) ?: "-"
-                                val correct = q.options.getOrNull(q.correctIndex) ?: "-"
-                                Text("→ $chosen", style = MaterialTheme.typography.bodySmall)
-                                if (!rec.isCorrect) {
-                                    Text("✓ $correct", style = MaterialTheme.typography.bodySmall, color = SvtSuccess)
+                                } else {
+                                    if (q.imageUrl.isNotBlank()) {
+                                        QuizQuestionImageBanner(
+                                            imageUrl = q.imageUrl,
+                                            contentDescription = stringResource(id = R.string.quiz_question_image_desc),
+                                            modifier = Modifier.padding(vertical = 4.dp)
+                                        )
+                                    }
+                                    Text(q.questionText, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                                    val chosen = q.options.getOrNull(rec.selectedIndex) ?: "-"
+                                    val correct = q.options.getOrNull(q.correctIndex) ?: "-"
+                                    Text("→ $chosen", style = MaterialTheme.typography.bodySmall)
+                                    if (!rec.isCorrect) {
+                                        Text("✓ $correct", style = MaterialTheme.typography.bodySmall, color = SvtSuccess)
+                                    }
                                 }
                                 if (q.explanation.isNotBlank()) {
                                     Text(
@@ -1957,6 +2064,10 @@ private fun ManualCreateQuizDialog(
     var isDownloadable by remember { mutableStateOf(true) }
     var qText by remember { mutableStateOf("") }
     var qImageUrl by remember { mutableStateOf("") }
+    var qType by remember { mutableStateOf(QuizQuestion.QUESTION_TYPE_MCQ) }
+    var diagramZoneCounter by remember { mutableIntStateOf(1) }
+    val draftDiagramZones = remember { mutableStateListOf<DiagramTargetZone>() }
+    var selectedDiagramZoneId by remember { mutableStateOf<String?>(null) }
     var isProcessingImage by remember { mutableStateOf(false) }
     var imagePickError by remember { mutableStateOf<String?>(null) }
     var opt1 by remember { mutableStateOf("") }
@@ -1989,7 +2100,11 @@ private fun ManualCreateQuizDialog(
             isProcessingImage = true
             imagePickError = null
             coroutineScope.launch {
-                val res = AvatarStorageHelper.encodeQuizQuestionImage(context, uri)
+                val res = if (qType == QuizQuestion.QUESTION_TYPE_DIAGRAM) {
+                    AvatarStorageHelper.encodeDiagramChartImage(context, uri)
+                } else {
+                    AvatarStorageHelper.encodeQuizQuestionImage(context, uri)
+                }
                 isProcessingImage = false
                 res.onSuccess { encoded ->
                     qImageUrl = encoded
@@ -2080,7 +2195,13 @@ private fun ManualCreateQuizDialog(
                                         maxLines = 2,
                                         overflow = TextOverflow.Ellipsis
                                     )
-                                    if (existingQ.imageUrl.isNotBlank()) {
+                                    if (existingQ.isDiagramQuestion) {
+                                        Text(
+                                            text = stringResource(id = R.string.diagram_card_badge, existingQ.diagramZones.size),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                    } else if (existingQ.imageUrl.isNotBlank()) {
                                         Text(
                                             text = stringResource(id = R.string.quiz_question_has_image_badge),
                                             style = MaterialTheme.typography.labelSmall,
@@ -2105,6 +2226,22 @@ private fun ManualCreateQuizDialog(
 
                 Spacer(Modifier.height(4.dp))
                 Text("${stringResource(id = R.string.quiz_add_question)} (${questionsList.size})", style = MaterialTheme.typography.titleSmall)
+
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(
+                        selected = qType == QuizQuestion.QUESTION_TYPE_MCQ,
+                        onClick = { qType = QuizQuestion.QUESTION_TYPE_MCQ },
+                        label = { Text(stringResource(id = R.string.quiz_type_mcq)) },
+                        modifier = Modifier.testTag("manual_type_mcq_chip")
+                    )
+                    FilterChip(
+                        selected = qType == QuizQuestion.QUESTION_TYPE_DIAGRAM,
+                        onClick = { qType = QuizQuestion.QUESTION_TYPE_DIAGRAM },
+                        label = { Text(stringResource(id = R.string.quiz_type_diagram)) },
+                        modifier = Modifier.testTag("manual_type_diagram_chip")
+                    )
+                }
+
                 OutlinedTextField(
                     value = qText,
                     onValueChange = { qText = it },
@@ -2112,7 +2249,7 @@ private fun ManualCreateQuizDialog(
                     modifier = Modifier.fillMaxWidth()
                 )
 
-                // Optional QCM question image attachment
+                // Question image / diagram chart attachment
                 Surface(
                     color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
                     shape = MaterialTheme.shapes.small,
@@ -2123,11 +2260,14 @@ private fun ManualCreateQuizDialog(
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Text(
-                            text = stringResource(id = R.string.quiz_question_image_optional),
+                            text = stringResource(
+                                id = if (qType == QuizQuestion.QUESTION_TYPE_DIAGRAM) R.string.diagram_pick_chart
+                                else R.string.quiz_question_image_optional
+                            ),
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.primary
                         )
-                        if (qImageUrl.isNotBlank()) {
+                        if (qImageUrl.isNotBlank() && qType == QuizQuestion.QUESTION_TYPE_MCQ) {
                             QuizQuestionImageBanner(
                                 imageUrl = qImageUrl,
                                 contentDescription = stringResource(id = R.string.quiz_question_image_desc)
@@ -2183,6 +2323,8 @@ private fun ManualCreateQuizDialog(
                                     onClick = {
                                         qImageUrl = ""
                                         imagePickError = null
+                                        draftDiagramZones.clear()
+                                        selectedDiagramZoneId = null
                                     },
                                     modifier = Modifier.testTag("manual_question_remove_image_btn")
                                 ) {
@@ -2195,31 +2337,73 @@ private fun ManualCreateQuizDialog(
                     }
                 }
 
-                OutlinedTextField(
-                    value = opt1,
-                    onValueChange = { opt1 = it },
-                    label = { Text(stringResource(id = R.string.quiz_option_label, 1)) },
-                    modifier = Modifier.fillMaxWidth()
-                )
-                OutlinedTextField(
-                    value = opt2,
-                    onValueChange = { opt2 = it },
-                    label = { Text(stringResource(id = R.string.quiz_option_label, 2)) },
-                    modifier = Modifier.fillMaxWidth()
-                )
-                OutlinedTextField(
-                    value = opt3,
-                    onValueChange = { opt3 = it },
-                    label = { Text(stringResource(id = R.string.quiz_option_label, 3)) },
-                    modifier = Modifier.fillMaxWidth()
-                )
+                if (qType == QuizQuestion.QUESTION_TYPE_DIAGRAM) {
+                    if (qImageUrl.isNotBlank()) {
+                        DiagramZoneEditorCanvas(
+                            imageUrl = qImageUrl,
+                            zones = draftDiagramZones,
+                            selectedZoneId = selectedDiagramZoneId,
+                            onSelectZone = { selectedDiagramZoneId = it },
+                            onAddZoneAt = { nx, ny ->
+                                if (draftDiagramZones.size < DiagramExerciseLogic.MAX_ZONES_PER_DIAGRAM) {
+                                    val newId = "z$diagramZoneCounter"
+                                    diagramZoneCounter++
+                                    draftDiagramZones.add(
+                                        DiagramTargetZone(
+                                            id = newId,
+                                            label = "",
+                                            x = nx,
+                                            y = ny
+                                        )
+                                    )
+                                    selectedDiagramZoneId = newId
+                                }
+                            },
+                            onMoveZone = { id, nx, ny ->
+                                val zIdx = draftDiagramZones.indexOfFirst { it.id == id }
+                                if (zIdx >= 0) {
+                                    draftDiagramZones[zIdx] = draftDiagramZones[zIdx].copy(x = nx, y = ny)
+                                }
+                            },
+                            onUpdateZoneLabel = { id, lbl ->
+                                val zIdx = draftDiagramZones.indexOfFirst { it.id == id }
+                                if (zIdx >= 0) {
+                                    draftDiagramZones[zIdx] = draftDiagramZones[zIdx].copy(label = lbl)
+                                }
+                            },
+                            onDeleteZone = { id ->
+                                draftDiagramZones.removeAll { it.id == id }
+                                if (selectedDiagramZoneId == id) selectedDiagramZoneId = null
+                            }
+                        )
+                    }
+                } else {
+                    OutlinedTextField(
+                        value = opt1,
+                        onValueChange = { opt1 = it },
+                        label = { Text(stringResource(id = R.string.quiz_option_label, 1)) },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = opt2,
+                        onValueChange = { opt2 = it },
+                        label = { Text(stringResource(id = R.string.quiz_option_label, 2)) },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = opt3,
+                        onValueChange = { opt3 = it },
+                        label = { Text(stringResource(id = R.string.quiz_option_label, 3)) },
+                        modifier = Modifier.fillMaxWidth()
+                    )
 
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(stringResource(id = R.string.quiz_correct_option), style = MaterialTheme.typography.labelMedium)
-                    (0..2).forEach { idx ->
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            RadioButton(selected = correctIdx == idx, onClick = { correctIdx = idx })
-                            Text("${idx + 1}")
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(stringResource(id = R.string.quiz_correct_option), style = MaterialTheme.typography.labelMedium)
+                        (0..2).forEach { idx ->
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                RadioButton(selected = correctIdx == idx, onClick = { correctIdx = idx })
+                                Text("${idx + 1}")
+                            }
                         }
                     }
                 }
@@ -2230,28 +2414,51 @@ private fun ManualCreateQuizDialog(
                     modifier = Modifier.fillMaxWidth()
                 )
 
+                val defaultDiagramPrompt = stringResource(id = R.string.diagram_default_prompt)
+                val cleanDraftZones = DiagramExerciseLogic.sanitizeZones(draftDiagramZones)
+                val pendingOpts = listOf(opt1.trim(), opt2.trim(), opt3.trim()).filter { it.isNotEmpty() }
+                val canAddCurrent = if (qType == QuizQuestion.QUESTION_TYPE_DIAGRAM) {
+                    qImageUrl.isNotBlank() && cleanDraftZones.isNotEmpty()
+                } else {
+                    qText.isNotBlank() && pendingOpts.size >= 2
+                }
+
                 OutlinedButton(
                     onClick = {
-                        val opts = listOf(opt1.trim(), opt2.trim(), opt3.trim()).filter { it.isNotEmpty() }
-                        if (qText.isNotBlank() && opts.size >= 2) {
-                            questionsList.add(
+                        if (canAddCurrent) {
+                            val newQ = if (qType == QuizQuestion.QUESTION_TYPE_DIAGRAM) {
+                                QuizQuestion(
+                                    questionText = qText.trim().ifBlank { defaultDiagramPrompt },
+                                    options = cleanDraftZones.map { it.label },
+                                    correctIndex = 0,
+                                    explanation = explanation.trim(),
+                                    imageUrl = qImageUrl,
+                                    questionType = QuizQuestion.QUESTION_TYPE_DIAGRAM,
+                                    diagramZones = cleanDraftZones
+                                )
+                            } else {
                                 QuizQuestion(
                                     questionText = qText.trim(),
-                                    options = opts,
-                                    correctIndex = correctIdx.coerceIn(0, opts.lastIndex),
+                                    options = pendingOpts,
+                                    correctIndex = correctIdx.coerceIn(0, pendingOpts.lastIndex),
                                     explanation = explanation.trim(),
                                     imageUrl = qImageUrl
                                 )
-                            )
+                            }
+                            questionsList.add(newQ)
                             qText = ""
                             qImageUrl = ""
                             imagePickError = null
+                            draftDiagramZones.clear()
+                            selectedDiagramZoneId = null
+                            diagramZoneCounter = 1
                             opt1 = ""
                             opt2 = ""
                             opt3 = ""
                             explanation = ""
                         }
                     },
+                    enabled = canAddCurrent,
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Icon(Icons.Filled.Add, contentDescription = null)
@@ -2261,20 +2468,39 @@ private fun ManualCreateQuizDialog(
             }
         },
         confirmButton = {
+            val defaultDiagramPrompt = stringResource(id = R.string.diagram_default_prompt)
+            val cleanDraftZones = DiagramExerciseLogic.sanitizeZones(draftDiagramZones)
             val pendingOpts = listOf(opt1.trim(), opt2.trim(), opt3.trim()).filter { it.isNotEmpty() }
-            val hasAtLeastOneQuestion = questionsList.isNotEmpty() || (qText.isNotBlank() && pendingOpts.size >= 2)
+            val hasPendingQuestion = if (qType == QuizQuestion.QUESTION_TYPE_DIAGRAM) {
+                qImageUrl.isNotBlank() && cleanDraftZones.isNotEmpty()
+            } else {
+                qText.isNotBlank() && pendingOpts.size >= 2
+            }
+            val hasAtLeastOneQuestion = questionsList.isNotEmpty() || hasPendingQuestion
             Button(
                 onClick = {
                     val finalQuestions = questionsList.toMutableList()
-                    if (qText.isNotBlank() && pendingOpts.size >= 2) {
+                    if (hasPendingQuestion) {
                         finalQuestions.add(
-                            QuizQuestion(
-                                questionText = qText.trim(),
-                                options = pendingOpts,
-                                correctIndex = correctIdx.coerceIn(0, pendingOpts.lastIndex),
-                                explanation = explanation.trim(),
-                                imageUrl = qImageUrl
-                            )
+                            if (qType == QuizQuestion.QUESTION_TYPE_DIAGRAM) {
+                                QuizQuestion(
+                                    questionText = qText.trim().ifBlank { defaultDiagramPrompt },
+                                    options = cleanDraftZones.map { it.label },
+                                    correctIndex = 0,
+                                    explanation = explanation.trim(),
+                                    imageUrl = qImageUrl,
+                                    questionType = QuizQuestion.QUESTION_TYPE_DIAGRAM,
+                                    diagramZones = cleanDraftZones
+                                )
+                            } else {
+                                QuizQuestion(
+                                    questionText = qText.trim(),
+                                    options = pendingOpts,
+                                    correctIndex = correctIdx.coerceIn(0, pendingOpts.lastIndex),
+                                    explanation = explanation.trim(),
+                                    imageUrl = qImageUrl
+                                )
+                            }
                         )
                     }
                     if (title.trim().length >= 2 && finalQuestions.isNotEmpty() && selectedClassIds.isNotEmpty()) {

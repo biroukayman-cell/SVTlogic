@@ -586,8 +586,16 @@ fun MainDashboardScreen(
                                 onRemoveOfflineQuiz = { quizId ->
                                     viewModel.removeOfflineQuiz(quizId)
                                 },
-                                onSubmitAttempt = { quiz, selectedAnswers, perQSecs, totalSecs, onDone ->
-                                    viewModel.submitQuizAttempt(context, quiz, selectedAnswers, perQSecs, totalSecs, onDone)
+                                onSubmitAttempt = { quiz, selectedAnswers, perQSecs, totalSecs, diagramAnswers, onDone ->
+                                    viewModel.submitQuizAttempt(
+                                        uiContext = context,
+                                        quiz = quiz,
+                                        selectedAnswers = selectedAnswers,
+                                        perQuestionSeconds = perQSecs,
+                                        totalDurationSeconds = totalSecs,
+                                        diagramAnswers = diagramAnswers,
+                                        onSubmitted = onDone
+                                    )
                                 },
                                 onDeleteQuiz = { quiz ->
                                     viewModel.deleteQuiz(context, quiz)
@@ -1138,7 +1146,7 @@ fun GuestMainDashboardScreen(
                                 onToggleQuizDownloadable = { onGuestBlocked() },
                                 onDownloadQuizOffline = { onGuestBlocked() },
                                 onRemoveOfflineQuiz = { onGuestBlocked() },
-                                onSubmitAttempt = { _, _, _, _, _ -> onGuestBlocked() },
+                                onSubmitAttempt = { _, _, _, _, _, _ -> onGuestBlocked() },
                                 currentLanguage = currentLanguage,
                                 isGuestMode = true,
                                 onGuestBlocked = onGuestBlocked

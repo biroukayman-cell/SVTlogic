@@ -15,6 +15,7 @@ import com.example.core.CacheTtlPolicy
 import com.example.core.CachedPdfFileInput
 import com.example.core.ConnectivityObserver
 import com.example.core.DeviceSessionManager
+import com.example.core.DiagramExerciseLogic
 import com.example.core.ImportedStudentRow
 import com.example.core.NotificationHelper
 import com.example.core.ParsedPdfClassDraft
@@ -2298,22 +2299,19 @@ class SvtMainViewModel(
         selectedAnswers: List<Int>,
         perQuestionSeconds: List<Long>,
         totalDurationSeconds: Long,
+        diagramAnswers: Map<Int, Map<String, String>> = emptyMap(),
         onSubmitted: (QuizAttempt) -> Unit
     ) {
         val profile = (profileState.value as? ProfileGateState.Ready)?.profile ?: return
-        val answersRecords = quiz.questions.mapIndexed { index, q ->
-            val selected = selectedAnswers.getOrElse(index) { -1 }
-            val isCorrect = selected == q.correctIndex
-            val timeSpent = perQuestionSeconds.getOrElse(index) { 0L }.coerceAtLeast(0L)
-            QuestionAnswerRecord(
-                questionIndex = index,
-                selectedIndex = selected,
-                isCorrect = isCorrect,
-                timeSpentSeconds = timeSpent
-            )
-        }
-        val score = answersRecords.count { it.isCorrect }.toDouble()
-        val maxScore = quiz.questions.size.coerceAtLeast(1).toDouble()
+        val computed = DiagramExerciseLogic.computeAttemptScoring(
+            questions = quiz.questions,
+            selectedAnswers = selectedAnswers,
+            perQuestionSeconds = perQuestionSeconds,
+            diagramAnswers = diagramAnswers
+        )
+        val answersRecords = computed.answers
+        val score = computed.score
+        val maxScore = computed.maxScore
         val deterministicAttemptId = buildDeterministicAttemptId(quiz.id, currentUserId)
 
         val localAttempt = QuizAttempt(
@@ -2360,7 +2358,8 @@ class SvtMainViewModel(
                     selectedAnswers = selectedAnswers,
                     perQuestionSeconds = perQuestionSeconds,
                     totalDurationSeconds = totalDurationSeconds,
-                    attemptId = deterministicAttemptId
+                    attemptId = deterministicAttemptId,
+                    diagramAnswers = diagramAnswers
                 )
                 onSubmitted(savedAttempt)
                 val updatedAttempts = studentAttempts.value.filterNot { it.quizId == quiz.id } + savedAttempt

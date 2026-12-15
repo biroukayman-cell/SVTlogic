@@ -12,6 +12,7 @@ import com.example.core.SupabaseClientProvider
 import com.example.data.model.Announcement
 import com.example.data.model.CourseResource
 import com.example.data.model.CustomGlossaryEntry
+import com.example.data.model.DiagramTargetZone
 import com.example.data.model.QuestionAnswerRecord
 import com.example.data.model.Quiz
 import com.example.data.model.QuizAttempt
@@ -868,12 +869,26 @@ class OfflineStorageManager(
                 val answers = mutableListOf<QuestionAnswerRecord>()
                 for (j in 0 until ansArr.length()) {
                     val a = ansArr.getJSONObject(j)
+                    val placementsObj = a.optJSONObject("zonePlacements")
+                    val placements = buildMap<String, String> {
+                        if (placementsObj != null) {
+                            val keys = placementsObj.keys()
+                            while (keys.hasNext()) {
+                                val key = keys.next()
+                                val value = placementsObj.optString(key, "")
+                                if (key.isNotBlank() && value.isNotBlank()) {
+                                    put(key, value)
+                                }
+                            }
+                        }
+                    }
                     answers.add(
                         QuestionAnswerRecord(
                             questionIndex = a.getInt("questionIndex"),
                             selectedIndex = a.getInt("selectedIndex"),
                             isCorrect = a.getBoolean("isCorrect"),
-                            timeSpentSeconds = a.getLong("timeSpentSeconds")
+                            timeSpentSeconds = a.getLong("timeSpentSeconds"),
+                            zonePlacements = placements
                         )
                     )
                 }
@@ -911,6 +926,11 @@ class OfflineStorageManager(
                         put("selectedIndex", rec.selectedIndex)
                         put("isCorrect", rec.isCorrect)
                         put("timeSpentSeconds", rec.timeSpentSeconds)
+                        if (rec.zonePlacements.isNotEmpty()) {
+                            put("zonePlacements", JSONObject().apply {
+                                rec.zonePlacements.forEach { (k, v) -> put(k, v) }
+                            })
+                        }
                     }
                 )
             }
@@ -1005,6 +1025,17 @@ class OfflineStorageManager(
         quiz.questions.forEach { q ->
             val optsArr = JSONArray()
             q.options.forEach { optsArr.put(it) }
+            val zonesArr = JSONArray()
+            q.diagramZones.forEach { zone ->
+                zonesArr.put(
+                    JSONObject().apply {
+                        put("id", zone.id)
+                        put("label", zone.label)
+                        put("x", zone.x.toDouble())
+                        put("y", zone.y.toDouble())
+                    }
+                )
+            }
             qArr.put(
                 JSONObject().apply {
                     put("questionText", q.questionText)
@@ -1013,6 +1044,10 @@ class OfflineStorageManager(
                     put("explanation", q.explanation)
                     if (q.imageUrl.isNotBlank()) {
                         put("imageUrl", q.imageUrl)
+                    }
+                    put("questionType", q.questionType)
+                    if (q.diagramZones.isNotEmpty()) {
+                        put("diagramZones", zonesArr)
                     }
                 }
             )
@@ -1034,18 +1069,35 @@ class OfflineStorageManager(
         val questions = mutableListOf<QuizQuestion>()
         for (i in 0 until qArr.length()) {
             val qObj = qArr.getJSONObject(i)
-            val optsArr = qObj.getJSONArray("options")
+            val optsArr = qObj.optJSONArray("options") ?: JSONArray()
             val opts = mutableListOf<String>()
             for (j in 0 until optsArr.length()) {
                 opts.add(optsArr.getString(j))
+            }
+            val zonesArr = qObj.optJSONArray("diagramZones")
+            val zones = mutableListOf<DiagramTargetZone>()
+            if (zonesArr != null) {
+                for (zIdx in 0 until zonesArr.length()) {
+                    val zObj = zonesArr.getJSONObject(zIdx)
+                    zones.add(
+                        DiagramTargetZone(
+                            id = zObj.optString("id"),
+                            label = zObj.optString("label"),
+                            x = zObj.optDouble("x", 0.5).toFloat(),
+                            y = zObj.optDouble("y", 0.5).toFloat()
+                        )
+                    )
+                }
             }
             questions.add(
                 QuizQuestion(
                     questionText = qObj.getString("questionText"),
                     options = opts,
-                    correctIndex = qObj.getInt("correctIndex"),
+                    correctIndex = qObj.optInt("correctIndex", 0),
                     explanation = qObj.optString("explanation"),
-                    imageUrl = qObj.optString("imageUrl", "")
+                    imageUrl = qObj.optString("imageUrl", ""),
+                    questionType = qObj.optString("questionType", QuizQuestion.QUESTION_TYPE_MCQ),
+                    diagramZones = zones
                 )
             )
         }

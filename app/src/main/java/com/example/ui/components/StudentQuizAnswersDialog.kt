@@ -407,41 +407,53 @@ fun StudentQuizAnswersReviewDialog(
                                     }
 
                                     if (q != null) {
-                                        if (q.imageUrl.isNotBlank()) {
-                                            QuizQuestionImageBanner(
-                                                imageUrl = q.imageUrl,
-                                                contentDescription = stringResource(id = R.string.quiz_question_image_desc),
-                                                modifier = Modifier.padding(vertical = 2.dp)
-                                            )
-                                        }
-                                        Text(
-                                            text = q.questionText,
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            fontWeight = FontWeight.SemiBold
-                                        )
-                                        val chosenText = if (rec.selectedIndex >= 0) {
-                                            q.options.getOrNull(rec.selectedIndex)
-                                                ?: stringResource(id = R.string.teacher_answers_no_selection)
-                                        } else {
-                                            stringResource(id = R.string.teacher_answers_no_selection)
-                                        }
-                                        Text(
-                                            text = stringResource(id = R.string.teacher_answers_student_choice, chosenText),
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = accent,
-                                            fontWeight = FontWeight.Medium
-                                        )
-                                        if (!rec.isCorrect) {
-                                            val correctText = q.options.getOrNull(q.correctIndex) ?: "-"
+                                        if (q.isDiagramQuestion) {
                                             Text(
-                                                text = stringResource(
-                                                    id = R.string.teacher_answers_correct_choice,
-                                                    correctText
-                                                ),
-                                                style = MaterialTheme.typography.bodySmall,
-                                                color = SvtSuccess,
+                                                text = q.questionText,
+                                                style = MaterialTheme.typography.bodyMedium,
                                                 fontWeight = FontWeight.SemiBold
                                             )
+                                            DiagramCorrectionPreview(
+                                                question = q,
+                                                placements = rec.zonePlacements
+                                            )
+                                        } else {
+                                            if (q.imageUrl.isNotBlank()) {
+                                                QuizQuestionImageBanner(
+                                                    imageUrl = q.imageUrl,
+                                                    contentDescription = stringResource(id = R.string.quiz_question_image_desc),
+                                                    modifier = Modifier.padding(vertical = 2.dp)
+                                                )
+                                            }
+                                            Text(
+                                                text = q.questionText,
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                            val chosenText = if (rec.selectedIndex >= 0) {
+                                                q.options.getOrNull(rec.selectedIndex)
+                                                    ?: stringResource(id = R.string.teacher_answers_no_selection)
+                                            } else {
+                                                stringResource(id = R.string.teacher_answers_no_selection)
+                                            }
+                                            Text(
+                                                text = stringResource(id = R.string.teacher_answers_student_choice, chosenText),
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = accent,
+                                                fontWeight = FontWeight.Medium
+                                            )
+                                            if (!rec.isCorrect) {
+                                                val correctText = q.options.getOrNull(q.correctIndex) ?: "-"
+                                                Text(
+                                                    text = stringResource(
+                                                        id = R.string.teacher_answers_correct_choice,
+                                                        correctText
+                                                    ),
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = SvtSuccess,
+                                                    fontWeight = FontWeight.SemiBold
+                                                )
+                                            }
                                         }
                                         if (q.explanation.isNotBlank()) {
                                             Text(

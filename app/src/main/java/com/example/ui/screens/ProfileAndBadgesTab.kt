@@ -3062,7 +3062,7 @@ private fun PublishAppUpdateDialog(
         )
     }
     var versionCodeText by remember { mutableStateOf((BuildConfig.VERSION_CODE + 1).toString()) }
-    var versionName by remember { mutableStateOf("1.${BuildConfig.VERSION_CODE + 1}") }
+    var versionName by remember { mutableStateOf("3.${BuildConfig.VERSION_CODE + 1}") }
     var releaseNotes by remember { mutableStateOf("") }
     var downloadUrl by remember { mutableStateOf("") }
     var localError by remember { mutableStateOf<String?>(null) }

@@ -851,22 +851,41 @@ object TeacherAnalyticsLogic {
             } else {
                 0
             }
-            val wrongOptions = records
-                .filter { !it.isCorrect }
-                .groupBy { rec ->
-                    if (rec.selectedIndex in question.options.indices) {
-                        question.options[rec.selectedIndex]
-                    } else {
-                        "Aucune réponse"
+            val wrongOptions = if (question.isDiagramQuestion) {
+                records
+                    .filter { !it.isCorrect }
+                    .flatMap { rec ->
+                        val eval = DiagramExerciseLogic.evaluateDiagramQuestion(question, rec.zonePlacements)
+                        eval.zoneResults.filter { !it.isCorrect }.map { zr ->
+                            val got = zr.placedLabel.ifBlank { "?" }
+                            "${zr.zone.label} ← $got"
+                        }
                     }
-                }
-                .map { (optText, list) ->
-                    QuizWrongOptionFrequency(optionText = optText, count = list.size)
-                }
-                .sortedWith(
-                    compareByDescending<QuizWrongOptionFrequency> { it.count }
-                        .thenBy { it.optionText.lowercase() }
-                )
+                    .groupingBy { it }
+                    .eachCount()
+                    .map { (txt, cnt) -> QuizWrongOptionFrequency(optionText = txt, count = cnt) }
+                    .sortedWith(
+                        compareByDescending<QuizWrongOptionFrequency> { it.count }
+                            .thenBy { it.optionText.lowercase() }
+                    )
+            } else {
+                records
+                    .filter { !it.isCorrect }
+                    .groupBy { rec ->
+                        if (rec.selectedIndex in question.options.indices) {
+                            question.options[rec.selectedIndex]
+                        } else {
+                            "Aucune réponse"
+                        }
+                    }
+                    .map { (optText, list) ->
+                        QuizWrongOptionFrequency(optionText = optText, count = list.size)
+                    }
+                    .sortedWith(
+                        compareByDescending<QuizWrongOptionFrequency> { it.count }
+                            .thenBy { it.optionText.lowercase() }
+                    )
+            }
 
             val avgTime = if (records.isEmpty()) {
                 0
@@ -877,7 +896,11 @@ object TeacherAnalyticsLogic {
             QuizFrequentErrorQuestionMetric(
                 questionNumber = qIdx + 1,
                 questionText = question.questionText,
-                correctOptionText = question.options.getOrNull(question.correctIndex).orEmpty(),
+                correctOptionText = if (question.isDiagramQuestion) {
+                    question.diagramZones.joinToString(", ") { it.label }
+                } else {
+                    question.options.getOrNull(question.correctIndex).orEmpty()
+                },
                 explanation = question.explanation,
                 totalResponses = totalResponses,
                 correctCount = correctCount,

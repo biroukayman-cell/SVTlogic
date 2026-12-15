@@ -165,12 +165,32 @@ object AvatarStorageHelper {
     suspend fun encodeQuizQuestionImage(
         context: Context,
         sourceUri: Uri
+    ): Result<String> = encodeCompressedImage(
+        context = context,
+        sourceUri = sourceUri,
+        maxDimensionPx = 512,
+        maxBytes = 32_000
+    )
+
+    suspend fun encodeDiagramChartImage(
+        context: Context,
+        sourceUri: Uri
+    ): Result<String> = encodeCompressedImage(
+        context = context,
+        sourceUri = sourceUri,
+        maxDimensionPx = 720,
+        maxBytes = 42_000
+    )
+
+    private suspend fun encodeCompressedImage(
+        context: Context,
+        sourceUri: Uri,
+        maxDimensionPx: Int,
+        maxBytes: Int
     ): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
             val primaryResolver = context.contentResolver
             val appResolver = context.applicationContext.contentResolver
-            val maxQuestionDim = 512
-            val maxQuestionBytes = 32_000
 
             val imageBytes = readUriBytes(primaryResolver, sourceUri)
                 ?: readUriBytes(appResolver, sourceUri)
@@ -182,7 +202,7 @@ object AvatarStorageHelper {
                 val srcH = boundsOpts.outHeight
                 if (srcW > 0 && srcH > 0) {
                     var sampleSize = 1
-                    while (max(srcW / sampleSize, srcH / sampleSize) > maxQuestionDim * 2) {
+                    while (max(srcW / sampleSize, srcH / sampleSize) > maxDimensionPx * 2) {
                         sampleSize *= 2
                     }
                     val opts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
@@ -194,11 +214,11 @@ object AvatarStorageHelper {
                 ?: decodeWithImageDecoder(appResolver, sourceUri)
                 ?: error("Cannot open selected question image")
 
-            val scaledBitmap = scaleBitmapToMax(rawBitmap, maxQuestionDim)
+            val scaledBitmap = scaleBitmapToMax(rawBitmap, maxDimensionPx)
             if (scaledBitmap !== rawBitmap) {
                 rawBitmap.recycle()
             }
-            val compressedBytes = compressWithinLimit(scaledBitmap, maxQuestionBytes)
+            val compressedBytes = compressWithinLimit(scaledBitmap, maxBytes)
             scaledBitmap.recycle()
             encodeWebpBytesToDataUri(compressedBytes)
         }

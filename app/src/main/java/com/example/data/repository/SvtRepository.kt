@@ -8,6 +8,7 @@ import com.example.core.AppUpdateUrlHelper
 import com.example.core.AuthSessionDraft
 import com.example.core.CacheTtlPolicy
 import com.example.core.DeltaSyncPlanner
+import com.example.core.DiagramExerciseLogic
 import com.example.core.OperationType
 import com.example.core.QuotaBackoffGuard
 import com.example.core.RowVersionHeader
@@ -1939,12 +1940,7 @@ class SvtRepository(
         val cleanNotifTitle = notifTitle.trim().ifBlank { cleanTitle }.take(200)
         val cleanNotifBody = notifBody.trim().ifBlank { cleanTitle }.take(1000)
         val cleanQuestions = questions.take(20).map { q ->
-            q.copy(
-                questionText = q.questionText.trim(),
-                options = q.options.map { it.trim() },
-                explanation = q.explanation.trim(),
-                imageUrl = q.imageUrl.trim()
-            )
+            DiagramExerciseLogic.sanitizeQuestion(q)
         }
         val cleanStudents = approvedStudentIds.distinct().take(500)
         val now = SvtTimestamp.now()
@@ -2041,23 +2037,19 @@ class SvtRepository(
         selectedAnswers: List<Int>,
         perQuestionSeconds: List<Long>,
         totalDurationSeconds: Long,
-        attemptId: String? = null
+        attemptId: String? = null,
+        diagramAnswers: Map<Int, Map<String, String>> = emptyMap()
     ): QuizAttempt {
         val uid = requireUserId()
-        val limitedQuestions = quiz.questions.take(20)
-        val answersRecords = limitedQuestions.mapIndexed { index, q ->
-            val selected = selectedAnswers.getOrElse(index) { -1 }
-            val isCorrect = selected == q.correctIndex
-            val timeSpent = perQuestionSeconds.getOrElse(index) { 0L }.coerceAtLeast(0L)
-            QuestionAnswerRecord(
-                questionIndex = index,
-                selectedIndex = selected,
-                isCorrect = isCorrect,
-                timeSpentSeconds = timeSpent
-            )
-        }
-        val maxScore = limitedQuestions.size.coerceIn(1, 1000).toDouble()
-        val score = answersRecords.count { it.isCorrect }.toDouble().coerceIn(0.0, maxScore)
+        val computed = DiagramExerciseLogic.computeAttemptScoring(
+            questions = quiz.questions,
+            selectedAnswers = selectedAnswers,
+            perQuestionSeconds = perQuestionSeconds,
+            diagramAnswers = diagramAnswers
+        )
+        val answersRecords = computed.answers
+        val maxScore = computed.maxScore
+        val score = computed.score
         val safeQuizTitle = quiz.title.trim().ifBlank { "QCM SVT" }.take(200)
         val safeStudentName = studentName.trim().ifBlank { "Élève" }.take(100)
         val safeDuration = totalDurationSeconds.coerceIn(0L, 86400L)

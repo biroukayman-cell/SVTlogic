@@ -208,13 +208,31 @@ data class RosterStudent(
 )
 
 @Serializable
+data class DiagramTargetZone(
+    val id: String = "",
+    val label: String = "",
+    val x: Float = 0.5f,
+    val y: Float = 0.5f
+)
+
+@Serializable
 data class QuizQuestion(
     val questionText: String = "",
     val options: List<String> = emptyList(),
     val correctIndex: Int = 0,
     val explanation: String = "",
-    val imageUrl: String = ""
-)
+    val imageUrl: String = "",
+    val questionType: String = QUESTION_TYPE_MCQ,
+    val diagramZones: List<DiagramTargetZone> = emptyList()
+) {
+    val isDiagramQuestion: Boolean
+        get() = questionType == QUESTION_TYPE_DIAGRAM && diagramZones.isNotEmpty()
+
+    companion object {
+        const val QUESTION_TYPE_MCQ = "mcq"
+        const val QUESTION_TYPE_DIAGRAM = "diagram"
+    }
+}
 
 @Serializable
 data class Quiz(
@@ -237,7 +255,8 @@ data class QuestionAnswerRecord(
     val questionIndex: Int = 0,
     val selectedIndex: Int = -1,
     val isCorrect: Boolean = false,
-    val timeSpentSeconds: Long = 0L
+    val timeSpentSeconds: Long = 0L,
+    val zonePlacements: Map<String, String> = emptyMap()
 )
 
 @Serializable
