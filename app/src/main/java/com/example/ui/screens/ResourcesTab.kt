@@ -21,6 +21,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -136,6 +138,7 @@ import com.example.core.VideoPlayerCache
 import com.example.data.model.CourseResource
 import com.example.data.model.Enrollment
 import com.example.data.model.RosterStudent
+import com.example.data.model.SvtClass
 import com.example.data.model.VideoTracking
 import com.example.data.offline.DownloadedResource
 import com.example.data.offline.OfflineStorageManager
@@ -195,7 +198,21 @@ fun ResourcesTab(
     isGuestMode: Boolean = false,
     onGuestBlocked: () -> Unit = {},
     showAddDialog: Boolean? = null,
-    onShowAddDialogChange: ((Boolean) -> Unit)? = null
+    onShowAddDialogChange: ((Boolean) -> Unit)? = null,
+    teacherClasses: List<SvtClass> = emptyList(),
+    onAddResourceToClasses: (
+        classIds: List<String>,
+        title: String,
+        desc: String,
+        type: String,
+        url: String,
+        durationSec: Long,
+        isDownloadable: Boolean
+    ) -> Unit = { classIds, title, desc, type, url, dur, isDownloadable ->
+        classIds.firstOrNull()?.let { cid ->
+            onAddResource(cid, title, desc, type, url, dur, isDownloadable)
+        }
+    }
 ) {
     val context = LocalContext.current
 
@@ -750,10 +767,13 @@ fun ResourcesTab(
         }
     }
 
-    if (resolvedShowAddDialog && selectedClassId != null) {
+    if (resolvedShowAddDialog && (selectedClassId != null || teacherClasses.isNotEmpty())) {
+        val defaultClassId = selectedClassId ?: teacherClasses.firstOrNull()?.id.orEmpty()
         AddResourceDialog(
-            onSave = { title, desc, type, url, dur, isDownloadable ->
-                onAddResource(selectedClassId, title, desc, type, url, dur, isDownloadable)
+            teacherClasses = teacherClasses,
+            initialClassId = defaultClassId,
+            onSave = { classIds, title, desc, type, url, dur, isDownloadable ->
+                onAddResourceToClasses(classIds, title, desc, type, url, dur, isDownloadable)
                 setShowAddDialog(false)
             },
             onDismiss = { setShowAddDialog(false) }
@@ -2084,9 +2104,13 @@ private fun TeacherFileTrackingDialog(
     )
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun AddResourceDialog(
+    teacherClasses: List<SvtClass>,
+    initialClassId: String,
     onSave: (
+        classIds: List<String>,
         title: String,
         desc: String,
         type: String,
@@ -2111,6 +2135,15 @@ private fun AddResourceDialog(
     var isDownloadable by rememberSaveable { mutableStateOf(true) }
     var isLocalStagingFile by rememberSaveable { mutableStateOf(false) }
     val isStagingFile = isLocalStagingFile || resourcePickEvent is PendingResourcePickEvent.Staging
+    var selectedClassIds by remember(teacherClasses, initialClassId) {
+        val validInitial = when {
+            teacherClasses.any { it.id == initialClassId } -> setOf(initialClassId)
+            teacherClasses.isNotEmpty() -> setOf(teacherClasses.first().id)
+            initialClassId.isNotBlank() -> setOf(initialClassId)
+            else -> emptySet()
+        }
+        mutableStateOf(validInitial)
+    }
 
     LaunchedEffect(resourcePickEvent) {
         when (val ev = resourcePickEvent) {
@@ -2206,6 +2239,65 @@ private fun AddResourceDialog(
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                if (teacherClasses.isNotEmpty()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = stringResource(id = R.string.resource_target_classes_label),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.weight(1f)
+                            )
+                            if (teacherClasses.size > 1) {
+                                TextButton(
+                                    onClick = {
+                                        selectedClassIds = if (selectedClassIds.size == teacherClasses.size) {
+                                            setOf(initialClassId.ifBlank { teacherClasses.first().id })
+                                        } else {
+                                            teacherClasses.map { it.id }.toSet()
+                                        }
+                                    },
+                                    modifier = Modifier.testTag("resource_select_all_classes_button")
+                                ) {
+                                    Text(stringResource(id = R.string.quiz_select_all_classes))
+                                }
+                            }
+                        }
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            teacherClasses.forEach { svtClass ->
+                                val isSelected = selectedClassIds.contains(svtClass.id)
+                                FilterChip(
+                                    selected = isSelected,
+                                    onClick = {
+                                        selectedClassIds = if (isSelected) {
+                                            selectedClassIds - svtClass.id
+                                        } else {
+                                            selectedClassIds + svtClass.id
+                                        }
+                                    },
+                                    leadingIcon = if (isSelected) {
+                                        {
+                                            Icon(
+                                                imageVector = Icons.Filled.CheckCircle,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        }
+                                    } else null,
+                                    label = { Text(svtClass.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                    modifier = Modifier.testTag("resource_target_class_${svtClass.id}")
+                                )
+                            }
+                        }
+                    }
+                }
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     listOf(
                         "pdf" to R.string.resource_type_pdf,
@@ -2315,10 +2407,16 @@ private fun AddResourceDialog(
             }
         },
         confirmButton = {
+            val canSave = !isStagingFile &&
+                title.trim().length >= 2 &&
+                fileUrl.isNotBlank() &&
+                fileSizeError == null &&
+                selectedClassIds.isNotEmpty()
             Button(
                 onClick = {
-                    if (!isStagingFile && title.trim().length >= 2 && fileUrl.isNotBlank() && fileSizeError == null) {
+                    if (canSave) {
                         onSave(
+                            selectedClassIds.toList(),
                             title.trim(),
                             desc.trim(),
                             selectedType,
@@ -2328,9 +2426,15 @@ private fun AddResourceDialog(
                         )
                     }
                 },
-                enabled = !isStagingFile && title.trim().length >= 2 && fileUrl.isNotBlank() && fileSizeError == null
+                enabled = canSave,
+                modifier = Modifier.testTag("save_resource_button")
             ) {
-                Text(stringResource(id = R.string.profile_save))
+                val saveLabel = if (selectedClassIds.size > 1) {
+                    stringResource(id = R.string.resource_publish_to_classes_btn, selectedClassIds.size)
+                } else {
+                    stringResource(id = R.string.profile_save)
+                }
+                Text(saveLabel)
             }
         },
         dismissButton = {

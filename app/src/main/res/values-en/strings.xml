@@ -969,4 +969,72 @@
     <string name="diagram_card_badge">Diagram • %1$d zone(s)</string>
     <string name="diagram_mixed_badge">%1$d MCQ • %2$d diagram(s)</string>
     <string name="diagram_default_prompt">Label the target zones on the diagram below:</string>
+
+    <!-- Edit Student Name -->
+    <string name="student_name_invalid_error">Please enter a valid full name (at least 2 characters).</string>
+    <string name="student_name_updated_success">Student name updated: %1$s</string>
+    <string name="student_edit_name_title">Edit Student Name</string>
+    <string name="student_edit_name_desc">The new name will be synced with the official class roster and the student enrollment record.</string>
+    <string name="student_edit_name_label">Official Full Name</string>
+
+    <!-- Multi-class Courses -->
+    <string name="resource_min_one_class_error">Select at least one class to publish this course.</string>
+    <string name="resource_published_classes_success">Course published to %1$d class(es) successfully.</string>
+    <string name="resource_target_classes_label">Target Classes</string>
+    <string name="resource_publish_to_classes_btn">Publish (%1$d classes)</string>
+
+    <!-- Enhanced Analysis PDF -->
+    <string name="teacher_ai_pdf_external_analysis_subtitle">Structured summary and automatically extracted tables</string>
+    <string name="teacher_ai_pdf_prompt_subtitle">Educational context sent for analysis</string>
+    <string name="pdf_metrics_section_sub">Key indicators computed from recorded attempts</string>
+    <string name="pdf_kpi_avg_qcm">Quiz Average</string>
+    <string name="pdf_kpi_students">Students</string>
+    <string name="pdf_kpi_active_sub">Active / enrolled</string>
+    <string name="pdf_kpi_success_rate">Pass Rate</string>
+    <string name="pdf_kpi_struggling">Needs Support</string>
+    <string name="pdf_kpi_error_rate">Error Rate</string>
+    <string name="pdf_kpi_correct_answers">Correct Answers</string>
+    <string name="pdf_kpi_avg_duration">Average Duration</string>
+    <string name="pdf_table_classes_title">Table 1 — Class Summary</string>
+    <string name="pdf_table_classes_sub">Comparison of enrollment, averages, and pass rates</string>
+    <string name="pdf_table_students_title">Table — Student Results</string>
+    <string name="pdf_table_students_sub">Detailed ranking, scores, and individual statuses</string>
+    <string name="pdf_table_quizzes_title">Table — Quiz Performance</string>
+    <string name="pdf_table_quizzes_sub">Averages and attempt counts for each assessment</string>
+    <string name="pdf_table_weak_questions_title">Table — Most Challenging Questions</string>
+    <string name="pdf_table_weak_questions_sub">Topics to prioritize during remediation</string>
+    <string name="pdf_table_quiz_errors_title">Table — Frequent Errors Analysis</string>
+    <string name="pdf_table_quiz_errors_sub">Expected answers vs. most common misconceptions</string>
+
+    <!-- Student PDF Report Card -->
+    <string name="bulletin_export_button">Generate PDF Report Card</string>
+    <string name="bulletin_pdf_title">Quiz Report Card — %1$s</string>
+    <string name="bulletin_kpi_average">Overall Average</string>
+    <string name="bulletin_kpi_passed">Passed Quizzes</string>
+    <string name="bulletin_kpi_passed_sub">Score ≥ 50%</string>
+    <string name="bulletin_kpi_failed">Failed Quizzes</string>
+    <string name="bulletin_kpi_not_taken_sub">Incl. %1$d not taken</string>
+    <string name="bulletin_kpi_participation">Participation</string>
+    <string name="bulletin_no_quizzes_msg">No quizzes have been published for this class yet.</string>
+    <string name="bulletin_status_passed">Passed</string>
+    <string name="bulletin_status_failed">Failed</string>
+    <string name="bulletin_status_not_taken_failed">Not taken (Failed)</string>
+    <string name="bulletin_col_quiz">Quiz</string>
+    <string name="bulletin_col_chapter">Chapter</string>
+    <string name="bulletin_col_score">Score</string>
+    <string name="bulletin_col_date">Date</string>
+    <string name="bulletin_col_status">Status</string>
+    <string name="bulletin_appreciation_excellent">Excellent work! Strong mastery of the assessed Life &amp; Earth Sciences concepts.</string>
+    <string name="bulletin_appreciation_good">Good overall progress. Keep up the steady effort to reach excellence.</string>
+    <string name="bulletin_appreciation_average">Average results. More regular practice on the quizzes is recommended.</string>
+    <string name="bulletin_appreciation_support">Needs improvement. Targeted review and completing missing quizzes are recommended.</string>
+    <string name="bulletin_section_summary">1. Performance Summary</string>
+    <string name="bulletin_section_summary_sub">Overview across all quizzes published for the class</string>
+    <string name="bulletin_section_results">2. Full Class Quiz Breakdown</string>
+    <string name="bulletin_section_results_sub">Any unattempted quiz is graded 0 and counted as failed</string>
+    <string name="bulletin_section_appreciation">3. Teacher Feedback &amp; Validation</string>
+    <string name="bulletin_section_appreciation_sub">General remarks based on the overall assessment average</string>
+    <string name="bulletin_not_taken_rule_note">Note: %1$d unattempted quiz(zes) were scored 0 and counted as failed in the average calculation.</string>
+    <string name="bulletin_signature_line">SVT Teacher: %1$s — Signature: ________________________</string>
+    <string name="bulletin_footer_note">Educational report card generated by BioTerre SVT • Strictly for educational use</string>
 </resources>

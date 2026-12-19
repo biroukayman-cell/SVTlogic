@@ -85,10 +85,13 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.BuildConfig
 import com.example.R
+import com.example.core.AiAnalysisPdfExporter
 import com.example.core.AppLanguage
 import com.example.core.NotificationDrawerLogic
 import com.example.core.PendingFilePickStore
 import com.example.core.PendingPdfClassPickEvent
+import com.example.core.StudentBulletinLogic
+import com.example.core.StudentBulletinPdfExporter
 import com.example.core.StudentCredentialsPdfExporter
 import com.example.core.ThemeConfig
 import com.example.data.demo.GuestDemoData
@@ -198,6 +201,7 @@ fun MainDashboardScreen(
     val teacherAnnouncements by viewModel.teacherAnnouncements.collectAsStateWithLifecycle()
     val teacherMessages by viewModel.teacherMessages.collectAsStateWithLifecycle()
     val teacherCustomGlossary by viewModel.teacherCustomGlossary.collectAsStateWithLifecycle()
+    val teacherStudentAvatars by viewModel.teacherStudentAvatars.collectAsStateWithLifecycle()
 
     val studentEnrollment by viewModel.studentEnrollment.collectAsStateWithLifecycle()
     val studentAllowedLabDomains by viewModel.studentAllowedLabDomains.collectAsStateWithLifecycle()
@@ -544,6 +548,7 @@ fun MainDashboardScreen(
                                     onSelectTeacherProfileSection(1)
                                     selectTab(SvtTab.PROFILE)
                                 },
+                                studentAvatars = teacherStudentAvatars,
                                 onNavigateToTab = { targetTab -> selectTab(targetTab) }
                             )
 
@@ -685,6 +690,22 @@ fun MainDashboardScreen(
                                 },
                                 onRecordFileOpened = { res ->
                                     viewModel.recordFileOpened(context, res)
+                                },
+                                teacherClasses = if (isTeacher) teacherClasses else emptyList(),
+                                onAddResourceToClasses = { clsIds, title, desc, type, url, dur, isDownloadable ->
+                                    val notifTitle = context.getString(R.string.tab_resources)
+                                    viewModel.addResourceToClasses(
+                                        uiContext = context,
+                                        classIds = clsIds,
+                                        title = title,
+                                        description = desc,
+                                        type = type,
+                                        fileUrl = url,
+                                        durationSeconds = dur,
+                                        notifTitle = notifTitle,
+                                        notifBody = title,
+                                        isDownloadable = isDownloadable
+                                    )
                                 }
                             )
 
@@ -891,7 +912,55 @@ fun MainDashboardScreen(
                                     viewModel.updateClassDetails(context, cls, name, level, year, estId, estName)
                                 },
                                 selectedTeacherSection = teacherProfileSection,
-                                onSelectTeacherSection = onSelectTeacherProfileSection
+                                onSelectTeacherSection = onSelectTeacherProfileSection,
+                                studentAvatars = teacherStudentAvatars,
+                                onEditStudentName = { studentId, rosterId, classId, massarNumber, newName ->
+                                    viewModel.updateStudentOfficialName(
+                                        uiContext = context,
+                                        studentId = studentId,
+                                        rosterId = rosterId,
+                                        classId = classId,
+                                        massarNumber = massarNumber,
+                                        newName = newName
+                                    )
+                                },
+                                onExportStudentBulletin = { svtClass, studentName, studentIds, massarNumber, avatarUrl ->
+                                    coroutineScope.launch {
+                                        val report = StudentBulletinLogic.computeBulletin(
+                                            svtClass = svtClass,
+                                            studentName = studentName,
+                                            studentIds = studentIds,
+                                            massarNumber = massarNumber,
+                                            teacherName = profile.fullName,
+                                            allQuizzes = teacherQuizzes,
+                                            allAttempts = teacherAttempts
+                                        )
+                                        StudentBulletinPdfExporter.exportBulletinPdf(
+                                            context = context,
+                                            report = report,
+                                            avatarUrl = avatarUrl
+                                        ).onSuccess { result ->
+                                            val msg = if (result.savedToDownloads) {
+                                                context.getString(R.string.teacher_ai_pdf_saved, result.fileName)
+                                            } else {
+                                                context.getString(R.string.teacher_ai_pdf_saved_generic)
+                                            }
+                                            snackbarHostState.showSnackbar(msg)
+                                            AiAnalysisPdfExporter.openOrSharePdf(
+                                                context = context,
+                                                result = result,
+                                                title = context.getString(R.string.bulletin_pdf_title, studentName)
+                                            )
+                                        }.onFailure { err ->
+                                            snackbarHostState.showSnackbar(
+                                                context.getString(
+                                                    R.string.teacher_ai_pdf_error,
+                                                    err.localizedMessage ?: "PDF"
+                                                )
+                                            )
+                                        }
+                                    }
+                                }
                             )
                         }
                     }

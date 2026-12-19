@@ -63,6 +63,7 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.mapLatest
 import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.launch
@@ -778,6 +779,144 @@ class SvtRepository(
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.UPDATE, "users/$uid")
+            throw e
+        }
+    }
+
+    @kotlinx.serialization.Serializable
+    private data class StudentAvatarRow(
+        @kotlinx.serialization.SerialName("id") val id: String = "",
+        @kotlinx.serialization.SerialName("avatar_url") val avatarUrl: String? = null,
+        @kotlinx.serialization.SerialName("updated_at") val updatedAt: SvtTimestamp? = null
+    )
+
+    fun observeTeacherStudentAvatars(teacherId: String): Flow<Map<String, String>> =
+        observeCachedDeltaList(
+            table = "users",
+            cacheKey = "tch_stu_avatars_$teacherId",
+            ttlMs = CacheTtlPolicy.TTL_TEACHER_DATA_MS,
+            op = OperationType.LIST,
+            path = "users",
+            idSelector = { it.id },
+            versionSelector = { RowVersionHeader.buildItemToken(updatedAt = it.updatedAt) },
+            headerFetcher = {
+                client.postgrest.from("users")
+                    .select(Columns.list("id", "updated_at")) {
+                        filter { eq("role", "student") }
+                    }
+                    .decodeList<RowVersionHeader>()
+            },
+            fullAllFetcher = {
+                client.postgrest.from("users")
+                    .select(Columns.list("id", "avatar_url", "updated_at")) {
+                        filter { eq("role", "student") }
+                    }
+                    .decodeList<StudentAvatarRow>()
+            },
+            fullByIdsFetcher = { ids ->
+                client.postgrest.from("users")
+                    .select(Columns.list("id", "avatar_url", "updated_at")) {
+                        filter {
+                            eq("role", "student")
+                            isIn("id", ids)
+                        }
+                    }
+                    .decodeList<StudentAvatarRow>()
+            },
+            sorter = { it }
+        ).map { rows ->
+            rows.mapNotNull { row ->
+                val url = row.avatarUrl?.trim().orEmpty()
+                if (row.id.isNotBlank() && url.isNotBlank()) row.id to url else null
+            }.toMap()
+        }
+
+    suspend fun updateStudentNameByTeacher(
+        studentId: String?,
+        rosterId: String?,
+        classId: String,
+        massarNumber: String,
+        newName: String
+    ) {
+        val uid = requireUserId()
+        val cleanName = clampMinMax(newName, "Élève", 2, 100)
+        val nowIso = SvtTimestamp.nowIsoString()
+        val cleanRosterId = rosterId?.trim().orEmpty()
+        val cleanStudentId = studentId?.trim().orEmpty()
+        val cleanMassar = massarNumber.trim()
+        val cleanClassId = classId.trim()
+        try {
+            if (cleanRosterId.isNotEmpty()) {
+                client.postgrest.from("class_rosters").update({
+                    set("full_name", cleanName)
+                    set("updated_at", nowIso)
+                }) {
+                    filter {
+                        eq("id", cleanRosterId)
+                        eq("teacher_id", uid)
+                    }
+                }
+            } else if (cleanClassId.isNotEmpty() && cleanMassar.isNotEmpty()) {
+                runCatching {
+                    client.postgrest.from("class_rosters").update({
+                        set("full_name", cleanName)
+                        set("updated_at", nowIso)
+                    }) {
+                        filter {
+                            eq("teacher_id", uid)
+                            eq("class_id", cleanClassId)
+                            ilike("massar_code", cleanMassar)
+                        }
+                    }
+                }
+            }
+
+            if (cleanStudentId.isNotEmpty()) {
+                runCatching {
+                    client.postgrest.from("enrollments").update({
+                        set("student_name", cleanName)
+                        set("updated_at", nowIso)
+                    }) {
+                        filter {
+                            eq("teacher_id", uid)
+                            eq("student_id", cleanStudentId)
+                        }
+                    }
+                }
+                // Trigger protect_users_sensitive_columns() allows enrolled teachers to update non-sensitive full_name.
+                val looksLikeUuid = Regex(
+                    "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+                ).matches(cleanStudentId)
+                if (looksLikeUuid) {
+                    runCatching {
+                        client.postgrest.from("users").update({
+                            set("full_name", cleanName)
+                            set("updated_at", nowIso)
+                        }) {
+                            filter { eq("id", cleanStudentId) }
+                        }
+                    }
+                }
+            } else if (cleanClassId.isNotEmpty() && cleanMassar.isNotEmpty()) {
+                runCatching {
+                    client.postgrest.from("enrollments").update({
+                        set("student_name", cleanName)
+                        set("updated_at", nowIso)
+                    }) {
+                        filter {
+                            eq("teacher_id", uid)
+                            eq("class_id", cleanClassId)
+                            ilike("massar_code", cleanMassar)
+                        }
+                    }
+                }
+            }
+
+            notifyTableChanged("class_rosters", "enrollments", "users")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, "class_rosters/$cleanRosterId")
             throw e
         }
     }
@@ -2476,6 +2615,214 @@ class SvtRepository(
         }
     }
 
+    suspend fun createResourceForClasses(
+        classIds: List<String>,
+        title: String,
+        description: String,
+        type: String,
+        fileUrl: String,
+        durationSeconds: Long,
+        approvedStudentIdsByClass: Map<String, List<String>>,
+        notifTitle: String,
+        notifBody: String,
+        isDownloadable: Boolean = false
+    ): List<String> {
+        val uid = requireUserId()
+        val targetClasses = classIds.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        require(targetClasses.isNotEmpty()) { "At least one class is required" }
+
+        val cleanTitle = clampMinMax(title, "Ressource SVT", 2, 200)
+        val cleanDesc = description.trim().take(1000)
+        val cleanUrl = fileUrl.trim().take(1000)
+        val cleanNotifTitle = notifTitle.trim().ifBlank { cleanTitle }.take(200)
+        val cleanNotifBody = notifBody.trim().ifBlank { cleanTitle }.take(1000)
+        val now = SvtTimestamp.now()
+        val createdIds = mutableListOf<String>()
+
+        try {
+            val resourcesToInsert = targetClasses.map { targetClassId ->
+                val resId = "res_${UUID.randomUUID().toString().replace("-", "").take(10)}"
+                createdIds.add(resId)
+                CourseResource(
+                    id = resId,
+                    classId = targetClassId,
+                    teacherId = uid,
+                    title = cleanTitle,
+                    description = cleanDesc,
+                    type = type,
+                    fileUrl = cleanUrl,
+                    durationSeconds = durationSeconds.coerceIn(0L, 86400L),
+                    approvedStudentIds = emptyList(),
+                    isDownloadable = isDownloadable,
+                    createdAt = now,
+                    updatedAt = now
+                )
+            }
+            client.postgrest.from("resources").insert(resourcesToInsert)
+
+            val allStudents = targetClasses
+                .flatMap { cid -> approvedStudentIdsByClass[cid].orEmpty() }
+                .distinct()
+                .take(500)
+            if (allStudents.isNotEmpty()) {
+                val notifs = allStudents.map { studentId ->
+                    StudentNotification(
+                        id = "notif_${UUID.randomUUID().toString().replace("-", "").take(12)}",
+                        studentId = studentId,
+                        teacherId = uid,
+                        type = "resource",
+                        title = cleanNotifTitle,
+                        body = cleanNotifBody,
+                        isRead = false,
+                        createdAt = now
+                    )
+                }
+                client.postgrest.from("student_notifications").insert(notifs)
+            }
+            notifyTableChanged("resources", "student_notifications")
+            return createdIds
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.CREATE, "resources")
+            throw e
+        }
+    }
+
+    suspend fun uploadChunkedResourceToClasses(
+        appContext: Context,
+        classIds: List<String>,
+        title: String,
+        description: String,
+        type: String,
+        contentUriString: String,
+        durationSeconds: Long,
+        approvedStudentIdsByClass: Map<String, List<String>>,
+        notifTitle: String,
+        notifBody: String,
+        isDownloadable: Boolean = false
+    ): List<String> {
+        val uid = requireUserId()
+        val targetClasses = classIds.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        require(targetClasses.isNotEmpty()) { "At least one class is required" }
+
+        val uri = Uri.parse(contentUriString)
+        val (fileBytes, ext) = withContext(Dispatchers.IO) {
+            val resolver = appContext.contentResolver
+            val mime = resolver.getType(uri)
+            val fromMime = mime?.let { MimeTypeMap.getSingleton().getExtensionFromMimeType(it) }
+            val displayName = runCatching {
+                resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                    if (c.moveToFirst()) c.getString(0) else null
+                }
+            }.getOrNull()
+            val extResolved = when {
+                !fromMime.isNullOrBlank() -> fromMime.lowercase(Locale.US)
+                !displayName.isNullOrBlank() && displayName.contains('.') ->
+                    displayName.substringAfterLast('.').lowercase(Locale.US).take(5)
+                else -> OfflineStorageManager.inferExtension(contentUriString, type)
+            }
+
+            val input = try {
+                resolver.openInputStream(uri)
+            } catch (e: Exception) {
+                throw ResourceReadException("Cannot read selected file", e)
+            } ?: throw ResourceReadException("Cannot open selected file")
+
+            val out = ByteArrayOutputStream()
+            val buf = ByteArray(16 * 1024)
+            var total = 0L
+            input.use { stream ->
+                while (true) {
+                    val read = stream.read(buf)
+                    if (read == -1) break
+                    total += read
+                    if (total > MAX_CHUNKED_UPLOAD_BYTES) {
+                        throw ResourceUploadTooLargeException(total, MAX_CHUNKED_UPLOAD_BYTES)
+                    }
+                    out.write(buf, 0, read)
+                }
+            }
+            val bytes = out.toByteArray()
+            if (bytes.isEmpty()) {
+                throw ResourceReadException("Selected file is empty")
+            }
+            bytes to extResolved
+        }
+
+        // Upload the file ONCE to Supabase Storage and share its URL across all selected classes
+        val sharedFileKey = "res_${UUID.randomUUID().toString().replace("-", "").take(10)}"
+        val safeExt = ext.replace(Regex("[^a-z0-9]"), "").ifBlank { "bin" }
+        val storagePath = "$uid/$sharedFileKey.$safeExt"
+        val bucket = client.storage.from(COURSE_RESOURCES_BUCKET)
+
+        try {
+            bucket.upload(path = storagePath, data = fileBytes) {
+                upsert = true
+            }
+            val publicUrl = bucket.publicUrl(storagePath).trim().take(1000)
+
+            val cleanTitle = clampMinMax(title, "Ressource SVT", 2, 200)
+            val cleanDesc = description.trim().take(1000)
+            val cleanNotifTitle = notifTitle.trim().ifBlank { cleanTitle }.take(200)
+            val cleanNotifBody = notifBody.trim().ifBlank { cleanTitle }.take(1000)
+            val now = SvtTimestamp.now()
+            val createdIds = mutableListOf<String>()
+
+            val resourcesToInsert = targetClasses.mapIndexed { idx, targetClassId ->
+                val resId = if (idx == 0) {
+                    sharedFileKey
+                } else {
+                    "res_${UUID.randomUUID().toString().replace("-", "").take(10)}"
+                }
+                createdIds.add(resId)
+                CourseResource(
+                    id = resId,
+                    classId = targetClassId,
+                    teacherId = uid,
+                    title = cleanTitle,
+                    description = cleanDesc,
+                    type = type,
+                    fileUrl = publicUrl,
+                    durationSeconds = durationSeconds.coerceIn(0L, 86400L),
+                    approvedStudentIds = emptyList(),
+                    isDownloadable = isDownloadable,
+                    createdAt = now,
+                    updatedAt = now
+                )
+            }
+            client.postgrest.from("resources").insert(resourcesToInsert)
+
+            val allStudents = targetClasses
+                .flatMap { cid -> approvedStudentIdsByClass[cid].orEmpty() }
+                .distinct()
+                .take(500)
+            if (allStudents.isNotEmpty()) {
+                val notifs = allStudents.map { studentId ->
+                    StudentNotification(
+                        id = "notif_${UUID.randomUUID().toString().replace("-", "").take(12)}",
+                        studentId = studentId,
+                        teacherId = uid,
+                        type = "resource",
+                        title = cleanNotifTitle,
+                        body = cleanNotifBody,
+                        isRead = false,
+                        createdAt = now
+                    )
+                }
+                client.postgrest.from("student_notifications").insert(notifs)
+            }
+            notifyTableChanged("resources", "student_notifications")
+            return createdIds
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            runCatching { bucket.delete(storagePath) }
+            handleFirestoreError(e, OperationType.CREATE, "resources/$sharedFileKey")
+            throw e
+        }
+    }
+
     private suspend fun deleteStorageObjectForResource(fileUrl: String) {
         val marker = "/storage/v1/object/public/$COURSE_RESOURCES_BUCKET/"
         val idx = fileUrl.indexOf(marker)
@@ -2491,7 +2838,25 @@ class SvtRepository(
         val uid = requireUserId()
         if (resource.id.isBlank()) return
         try {
-            deleteStorageObjectForResource(resource.fileUrl)
+            // Only remove the Storage blob if no other class resource row still shares the same URL
+            val stillShared = if (resource.fileUrl.contains("/storage/v1/object/public/$COURSE_RESOURCES_BUCKET/")) {
+                runCatching {
+                    client.postgrest.from("resources")
+                        .select(Columns.list("id")) {
+                            filter {
+                                eq("teacher_id", uid)
+                                eq("file_url", resource.fileUrl)
+                                neq("id", resource.id)
+                            }
+                        }
+                        .decodeList<RowVersionHeader>()
+                        .isNotEmpty()
+                }.getOrDefault(true)
+            } else false
+
+            if (!stillShared) {
+                deleteStorageObjectForResource(resource.fileUrl)
+            }
             client.postgrest.from("video_tracking").delete {
                 filter {
                     eq("teacher_id", uid)

@@ -55,6 +55,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.core.AiAnalysisPdfExporter
+import com.example.core.AiPdfKpiItem
+import com.example.core.AiPdfTable
 import com.example.core.AppLanguage
 import com.example.core.ExternalAiAnalysisHelper
 import com.example.core.TeacherAnalyticsLogic
@@ -156,6 +158,175 @@ fun ClassAiAnalysisDialog(
         }
     }
 
+    val pdfKpis = remember(analysisInputs) {
+        if (analysisInputs.isEmpty()) {
+            emptyList()
+        } else {
+            val totalStudents = analysisInputs.sumOf { it.totalStudentsCount }
+            val activeStudents = analysisInputs.sumOf { it.activeQcmStudentsCount }
+            val avgPct = analysisInputs.map { it.classAveragePct }.average().roundToInt()
+            val totalOk = analysisInputs.sumOf { it.totalSucceededQuestions }
+            val totalKo = analysisInputs.sumOf { it.totalFailedQuestions }
+            val totalAns = totalOk + totalKo
+            val qRate = if (totalAns > 0) ((totalOk.toDouble() / totalAns) * 100.0).roundToInt() else 0
+            listOf(
+                AiPdfKpiItem(
+                    label = context.getString(R.string.pdf_kpi_avg_qcm),
+                    value = "$avgPct%",
+                    subtitle = "${analysisInputs.size} classe(s)",
+                    colorRgb = if (avgPct >= 50) Triple(21, 128, 61) else Triple(185, 28, 28)
+                ),
+                AiPdfKpiItem(
+                    label = context.getString(R.string.pdf_kpi_students),
+                    value = "$activeStudents/$totalStudents",
+                    subtitle = context.getString(R.string.pdf_kpi_active_sub),
+                    colorRgb = Triple(29, 78, 216)
+                ),
+                AiPdfKpiItem(
+                    label = context.getString(R.string.pdf_kpi_success_rate),
+                    value = "$qRate%",
+                    subtitle = "$totalOk ✓ / $totalKo ✗",
+                    colorRgb = Triple(15, 118, 110)
+                ),
+                AiPdfKpiItem(
+                    label = context.getString(R.string.pdf_kpi_struggling),
+                    value = "${analysisInputs.sumOf { it.strugglingStudentsCount }}",
+                    subtitle = "${analysisInputs.sumOf { it.inactiveStudentsCount }} inactif(s)",
+                    colorRgb = Triple(180, 108, 12)
+                )
+            )
+        }
+    }
+
+    val pdfTables = remember(analysisInputs) {
+        buildList {
+            if (analysisInputs.isNotEmpty()) {
+                add(
+                    AiPdfTable(
+                        title = context.getString(R.string.pdf_table_classes_title),
+                        subtitle = context.getString(R.string.pdf_table_classes_sub),
+                        headers = listOf("Classe", "Niveau", "Élèves", "Actifs", "Moy.", "✓ / ✗", "Statut"),
+                        rows = analysisInputs.map { inp ->
+                            val status = when {
+                                inp.classAveragePct >= 65 -> "Excellent"
+                                inp.classAveragePct >= 50 -> "Moyen"
+                                else -> "À renforcer"
+                            }
+                            listOf(
+                                inp.className,
+                                inp.level.ifBlank { "—" },
+                                "${inp.totalStudentsCount}",
+                                "${inp.activeQcmStudentsCount}",
+                                "${inp.classAveragePct}%",
+                                "${inp.totalSucceededQuestions} / ${inp.totalFailedQuestions}",
+                                status
+                            )
+                        },
+                        columnWeights = listOf(1.6f, 1.0f, 0.7f, 0.7f, 0.7f, 0.9f, 1.1f),
+                        headerColorRgb = Triple(15, 118, 110),
+                        statusColumnIndex = 6
+                    )
+                )
+            }
+            val studentRows = analysisInputs.flatMap { inp ->
+                inp.studentMetrics.map { st ->
+                    val status = when {
+                        st.quizzesTakenCount == 0 -> "Non fait"
+                        st.overallPercentage >= 65 -> "Réussi"
+                        st.overallPercentage >= 50 -> "Moyen"
+                        else -> "Échoué"
+                    }
+                    listOf(
+                        st.studentName,
+                        st.massarNumber.ifBlank { "—" },
+                        inp.className,
+                        "${st.quizzesTakenCount}/${st.totalClassQuizzesCount}",
+                        "${st.overallPercentage}%",
+                        "${st.succeededQuestions}/${st.failedQuestions}",
+                        status
+                    )
+                }
+            }
+            if (studentRows.isNotEmpty()) {
+                add(
+                    AiPdfTable(
+                        title = context.getString(R.string.pdf_table_students_title),
+                        subtitle = context.getString(R.string.pdf_table_students_sub),
+                        headers = listOf("Élève", "Massar", "Classe", "QCM", "Moy.", "✓/✗", "Statut"),
+                        rows = studentRows.take(120),
+                        columnWeights = listOf(1.9f, 1.0f, 1.0f, 0.65f, 0.65f, 0.75f, 0.95f),
+                        headerColorRgb = Triple(29, 78, 216),
+                        statusColumnIndex = 6
+                    )
+                )
+            }
+            val quizRows = analysisInputs.flatMap { inp ->
+                inp.quizMetrics.map { q ->
+                    val status = when {
+                        q.attemptsCount == 0 -> "Non fait"
+                        q.averagePct >= 65 -> "Acquis"
+                        q.averagePct >= 50 -> "Moyen"
+                        else -> "À renforcer"
+                    }
+                    listOf(
+                        q.quizTitle,
+                        q.chapterSvt.ifBlank { "—" },
+                        inp.className,
+                        "${q.attemptsCount}",
+                        "${q.averagePct}%",
+                        "${q.succeededQuestions}/${q.failedQuestions}",
+                        status
+                    )
+                }
+            }
+            if (quizRows.isNotEmpty()) {
+                add(
+                    AiPdfTable(
+                        title = context.getString(R.string.pdf_table_quizzes_title),
+                        subtitle = context.getString(R.string.pdf_table_quizzes_sub),
+                        headers = listOf("QCM", "Chapitre", "Classe", "Copies", "Moy.", "✓/✗", "Statut"),
+                        rows = quizRows.take(60),
+                        columnWeights = listOf(2.0f, 1.1f, 0.9f, 0.65f, 0.65f, 0.75f, 1.0f),
+                        headerColorRgb = Triple(180, 83, 9),
+                        statusColumnIndex = 6
+                    )
+                )
+            }
+            val weakQuestions = analysisInputs.flatMap { it.weakestQuestions }
+                .sortedBy { it.successRatePct }
+                .take(15)
+            if (weakQuestions.isNotEmpty()) {
+                add(
+                    AiPdfTable(
+                        title = context.getString(R.string.pdf_table_weak_questions_title),
+                        subtitle = context.getString(R.string.pdf_table_weak_questions_sub),
+                        headers = listOf("QCM", "Question", "✓", "✗", "Réussite"),
+                        rows = weakQuestions.map { w ->
+                            listOf(
+                                w.quizTitle,
+                                w.questionText,
+                                "${w.succeededCount}",
+                                "${w.failedCount}",
+                                "${w.successRatePct}%"
+                            )
+                        },
+                        columnWeights = listOf(1.3f, 2.7f, 0.5f, 0.5f, 0.8f),
+                        headerColorRgb = Triple(185, 28, 28)
+                    )
+                )
+            }
+        }
+    }
+
+    val pdfHeaderPills = remember(analysisInputs) {
+        buildList {
+            add("${analysisInputs.size} classe(s)")
+            add("${analysisInputs.sumOf { it.totalStudentsCount }} élèves")
+            val levels = analysisInputs.map { it.level }.filter { it.isNotBlank() }.distinct()
+            if (levels.size == 1) add(levels.first())
+        }
+    }
+
     val createPdfLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/pdf")
     ) { targetUri ->
@@ -166,14 +337,18 @@ fun ClassAiAnalysisDialog(
             metricsTitle = context.getString(R.string.teacher_ai_pdf_metrics_section),
             metricsLines = metricsLines,
             pastedAiAnalysis = pastedAiResponse,
-            promptText = promptText
+            promptText = promptText,
+            metricsSubtitle = context.getString(R.string.pdf_metrics_section_sub),
+            kpis = pdfKpis,
+            extraTables = pdfTables
         )
         AiAnalysisPdfExporter.writePdfToUri(
             context = context,
             targetUri = targetUri,
             documentTitle = docTitle,
             subtitle = scopeDisplayName,
-            sections = sections
+            sections = sections,
+            headerMetaPills = pdfHeaderPills
         ).onSuccess {
             Toast.makeText(
                 context,
@@ -378,14 +553,18 @@ fun ClassAiAnalysisDialog(
                                 metricsTitle = context.getString(R.string.teacher_ai_pdf_metrics_section),
                                 metricsLines = metricsLines,
                                 pastedAiAnalysis = pastedAiResponse,
-                                promptText = promptText
+                                promptText = promptText,
+                                metricsSubtitle = context.getString(R.string.pdf_metrics_section_sub),
+                                kpis = pdfKpis,
+                                extraTables = pdfTables
                             )
                             AiAnalysisPdfExporter.exportToDownloadsAndGetUri(
                                 context = context,
                                 fileName = fileName,
                                 documentTitle = docTitle,
                                 subtitle = scopeDisplayName,
-                                sections = sections
+                                sections = sections,
+                                headerMetaPills = pdfHeaderPills
                             ).onSuccess { result ->
                                 val toastText = if (result.savedToDownloads) {
                                     context.getString(R.string.teacher_ai_pdf_saved, result.fileName)

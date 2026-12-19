@@ -425,6 +425,12 @@ class SvtMainViewModel(
         else flowOf(emptyList())
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STREAM_STOP_TIMEOUT_MS), emptyList())
 
+    val teacherStudentAvatars: StateFlow<Map<String, String>> = canTeacherAccessFlow.flatMapLatest { eligible ->
+        if (eligible) repository.observeTeacherStudentAvatars(currentUserId)
+            .catchPreservingLast(isNonCancellableFirestoreError = { it is PostgrestRestException }) {}
+        else flowOf(emptyMap())
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STREAM_STOP_TIMEOUT_MS), emptyMap())
+
     // Student streams
     val studentRoster: StateFlow<RosterStudent?> = combine(
         isSessionActiveFlow,
@@ -2133,6 +2139,41 @@ class SvtMainViewModel(
         )
     }
 
+    fun updateStudentOfficialName(
+        uiContext: Context,
+        studentId: String?,
+        rosterId: String?,
+        classId: String,
+        massarNumber: String,
+        newName: String,
+        onDone: (Boolean) -> Unit = {}
+    ) {
+        val cleanName = newName.trim()
+        if (cleanName.length < 2) {
+            _actionError.value = uiContext.getString(R.string.student_name_invalid_error)
+            onDone(false)
+            return
+        }
+        viewModelScope.launch {
+            try {
+                repository.updateStudentNameByTeacher(
+                    studentId = studentId,
+                    rosterId = rosterId,
+                    classId = classId,
+                    massarNumber = massarNumber,
+                    newName = cleanName
+                )
+                _statusMessage.value = uiContext.getString(R.string.student_name_updated_success, cleanName)
+                onDone(true)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _actionError.value = userFriendlyFirestoreErrorMessage(uiContext, e, "Error")
+                onDone(false)
+            }
+        }
+    }
+
     fun deleteRosterStudent(roster: RosterStudent) {
         viewModelScope.launch {
             try {
@@ -2531,9 +2572,43 @@ class SvtMainViewModel(
         notifBody: String,
         isDownloadable: Boolean = false
     ) {
-        val approvedIds = teacherEnrollments.value
-            .filter { it.classId == classId && it.status == "approved" }
-            .map { it.studentId }
+        addResourceToClasses(
+            uiContext = uiContext,
+            classIds = listOf(classId),
+            title = title,
+            description = description,
+            type = type,
+            fileUrl = fileUrl,
+            durationSeconds = durationSeconds,
+            notifTitle = notifTitle,
+            notifBody = notifBody,
+            isDownloadable = isDownloadable
+        )
+    }
+
+    fun addResourceToClasses(
+        uiContext: Context,
+        classIds: List<String>,
+        title: String,
+        description: String,
+        type: String,
+        fileUrl: String,
+        durationSeconds: Long,
+        notifTitle: String,
+        notifBody: String,
+        isDownloadable: Boolean = false
+    ) {
+        val targetClassIds = classIds.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        if (targetClassIds.isEmpty()) {
+            _actionError.value = uiContext.getString(R.string.resource_min_one_class_error)
+            return
+        }
+        val enrollmentsSnapshot = teacherEnrollments.value
+        val approvedByClass = targetClassIds.associateWith { cid ->
+            enrollmentsSnapshot
+                .filter { it.classId == cid && it.status == "approved" }
+                .map { it.studentId }
+        }
         val trimmedUrl = fileUrl.trim()
         val isLocalPickedUri = trimmedUrl.startsWith("content://", ignoreCase = true) ||
             trimmedUrl.startsWith("file://", ignoreCase = true)
@@ -2544,34 +2619,41 @@ class SvtMainViewModel(
             }
             try {
                 if (isLocalPickedUri) {
-                    repository.uploadChunkedResource(
+                    repository.uploadChunkedResourceToClasses(
                         appContext = uiContext.applicationContext,
-                        classId = classId,
+                        classIds = targetClassIds,
                         title = title,
                         description = description,
                         type = type,
                         contentUriString = trimmedUrl,
                         durationSeconds = durationSeconds,
-                        approvedStudentIds = approvedIds,
+                        approvedStudentIdsByClass = approvedByClass,
                         notifTitle = notifTitle,
                         notifBody = notifBody,
                         isDownloadable = isDownloadable
                     )
-                    _statusMessage.value = uiContext.getString(R.string.resource_upload_success, title.trim())
                 } else {
                     val normalized = OfflineStorageManager.normalizeDownloadUrl(trimmedUrl)
-                    repository.createResource(
-                        classId = classId,
+                    repository.createResourceForClasses(
+                        classIds = targetClassIds,
                         title = title,
                         description = description,
                         type = type,
                         fileUrl = normalized,
                         durationSeconds = durationSeconds,
-                        approvedStudentIds = approvedIds,
+                        approvedStudentIdsByClass = approvedByClass,
                         notifTitle = notifTitle,
                         notifBody = notifBody,
                         isDownloadable = isDownloadable
                     )
+                }
+                _statusMessage.value = if (targetClassIds.size > 1) {
+                    uiContext.getString(
+                        R.string.resource_published_classes_success,
+                        targetClassIds.size
+                    )
+                } else {
+                    uiContext.getString(R.string.resource_upload_success, title.trim())
                 }
             } catch (e: CancellationException) {
                 throw e

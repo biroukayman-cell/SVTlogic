@@ -163,6 +163,7 @@ import com.example.ui.components.CreateOrEditEstablishmentDialog
 import com.example.ui.components.OrderedStudentListSection
 import com.example.ui.components.ProfileAvatarImage
 import com.example.ui.components.SetupSecurityPinDialog
+import com.example.ui.components.StudentAvatarBadge
 import com.example.ui.components.StudentListSortOption
 import com.example.ui.components.SvtEmptyStateCard
 import com.example.ui.components.SvtHeroBannerCard
@@ -253,6 +254,9 @@ fun ProfileAndBadgesTab(
     onUpdateClassDetails: (SvtClass, name: String, level: String, academicYear: String, establishmentId: String, establishmentName: String) -> Unit = { _, _, _, _, _, _ -> },
     selectedTeacherSection: Int = 0,
     onSelectTeacherSection: (Int) -> Unit = {},
+    studentAvatars: Map<String, String> = emptyMap(),
+    onEditStudentName: (studentId: String?, rosterId: String?, classId: String, massarNumber: String, newName: String) -> Unit = { _, _, _, _, _ -> },
+    onExportStudentBulletin: (svtClass: SvtClass, studentName: String, studentIds: Set<String>, massarNumber: String, avatarUrl: String?) -> Unit = { _, _, _, _, _ -> },
     onGuestBlocked: () -> Unit = {}
 ) {
     val context = LocalContext.current
@@ -273,6 +277,7 @@ fun ProfileAndBadgesTab(
     var studentToDelete by remember { mutableStateOf<Enrollment?>(null) }
     var studentToResetDevice by remember { mutableStateOf<Enrollment?>(null) }
     var studentToResetPassword by remember { mutableStateOf<Pair<RosterStudent, Enrollment?>?>(null) }
+    var studentToEditName by remember { mutableStateOf<StudentNameEditTarget?>(null) }
     var updateToDelete by remember { mutableStateOf<AppUpdateRelease?>(null) }
     var selectedBadgeCategory by remember { mutableStateOf<BadgeCategory?>(null) }
 
@@ -1387,26 +1392,85 @@ fun ProfileAndBadgesTab(
                                             it.studentId == roster.studentUid ||
                                                 it.massarNumber.equals(roster.massarNumber, ignoreCase = true)
                                         }
+                                        val resolvedAvatarStudentId = roster.studentUid.ifBlank { linkedEnrollment?.studentId.orEmpty() }
+                                        val studentAvatarUrl = studentAvatars[resolvedAvatarStudentId]
+                                            ?: linkedEnrollment?.studentId?.let { studentAvatars[it] }
+                                        val bulletinIds = setOfNotNull(
+                                            roster.studentUid.takeIf { it.isNotBlank() },
+                                            linkedEnrollment?.studentId?.takeIf { it.isNotBlank() }
+                                        )
                                         Row(
                                             modifier = Modifier
                                                 .fillMaxWidth()
                                                 .padding(vertical = 4.dp),
                                             verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.SpaceBetween
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                                         ) {
+                                            StudentAvatarBadge(
+                                                userId = resolvedAvatarStudentId.ifBlank { roster.id },
+                                                avatarUrl = studentAvatarUrl,
+                                                fullName = roster.fullName,
+                                                size = 36.dp
+                                            )
                                             Column(modifier = Modifier.weight(1f)) {
                                                 Text(
                                                     text = roster.fullName,
                                                     style = MaterialTheme.typography.bodyMedium,
-                                                    fontWeight = FontWeight.SemiBold
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
                                                 )
                                                 Text(
                                                     text = "${roster.massarNumber} • ${stringResource(id = R.string.teacher_roster_password_label, roster.provisionalPassword)}",
                                                     style = MaterialTheme.typography.bodySmall,
-                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
                                                 )
                                             }
                                             Row(verticalAlignment = Alignment.CenterVertically) {
+                                                IconButton(
+                                                    onClick = {
+                                                        studentToEditName = StudentNameEditTarget(
+                                                            studentId = resolvedAvatarStudentId.ifBlank { null },
+                                                            rosterId = roster.id,
+                                                            classId = svtClass.id,
+                                                            massarNumber = roster.massarNumber,
+                                                            currentName = roster.fullName
+                                                        )
+                                                    },
+                                                    modifier = Modifier
+                                                        .minimumInteractiveComponentSize()
+                                                        .testTag("edit_roster_name_${roster.massarNumber}")
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Filled.Edit,
+                                                        contentDescription = stringResource(id = R.string.student_edit_name_title),
+                                                        tint = MaterialTheme.colorScheme.primary,
+                                                        modifier = Modifier.size(18.dp)
+                                                    )
+                                                }
+                                                IconButton(
+                                                    onClick = {
+                                                        onExportStudentBulletin(
+                                                            svtClass,
+                                                            roster.fullName,
+                                                            bulletinIds,
+                                                            roster.massarNumber,
+                                                            studentAvatarUrl
+                                                        )
+                                                    },
+                                                    modifier = Modifier
+                                                        .minimumInteractiveComponentSize()
+                                                        .testTag("student_bulletin_roster_${roster.massarNumber}")
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Filled.PictureAsPdf,
+                                                        contentDescription = stringResource(id = R.string.bulletin_export_button),
+                                                        tint = SvtEmeraldPrimary,
+                                                        modifier = Modifier.size(18.dp)
+                                                    )
+                                                }
                                                 IconButton(
                                                     onClick = { studentToResetPassword = roster to linkedEnrollment },
                                                     modifier = Modifier
@@ -1416,7 +1480,7 @@ fun ProfileAndBadgesTab(
                                                     Icon(
                                                         imageVector = Icons.Filled.Key,
                                                         contentDescription = stringResource(id = R.string.teacher_reset_student_password_btn),
-                                                        tint = MaterialTheme.colorScheme.primary,
+                                                        tint = MaterialTheme.colorScheme.tertiary,
                                                         modifier = Modifier.size(18.dp)
                                                     )
                                                 }
@@ -1476,12 +1540,20 @@ fun ProfileAndBadgesTab(
                                             .fillMaxWidth()
                                             .padding(10.dp),
                                         verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.SpaceBetween
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                                     ) {
+                                        StudentAvatarBadge(
+                                            userId = enrollment.studentId,
+                                            avatarUrl = studentAvatars[enrollment.studentId],
+                                            fullName = pendingOfficialName,
+                                            size = 36.dp
+                                        )
                                         Column(modifier = Modifier.weight(1f)) {
                                             Text(
                                                 text = pendingOfficialName,
-                                                style = MaterialTheme.typography.titleSmall
+                                                style = MaterialTheme.typography.titleSmall,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
                                             )
                                             val subtitleText = listOfNotNull(
                                                 enrollment.massarNumber.takeIf { it.isNotBlank() },
@@ -1491,7 +1563,9 @@ fun ProfileAndBadgesTab(
                                                 Text(
                                                     text = subtitleText,
                                                     style = MaterialTheme.typography.bodySmall,
-                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
                                                 )
                                             }
                                         }
@@ -1551,15 +1625,33 @@ fun ProfileAndBadgesTab(
                                     roster = classRoster,
                                     enrollments = classEnrollments
                                 )
+                                val approvedAvatarUrl = studentAvatars[enrollment.studentId]
+                                    ?: matchingRoster?.studentUid?.let { studentAvatars[it] }
+                                val approvedBulletinIds = setOfNotNull(
+                                    enrollment.studentId.takeIf { it.isNotBlank() },
+                                    matchingRoster?.studentUid?.takeIf { it.isNotBlank() }
+                                )
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .padding(vertical = 4.dp),
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
+                                    StudentAvatarBadge(
+                                        userId = enrollment.studentId,
+                                        avatarUrl = approvedAvatarUrl,
+                                        fullName = approvedOfficialName,
+                                        size = 38.dp
+                                    )
                                     Column(modifier = Modifier.weight(1f)) {
-                                        Text(approvedOfficialName, style = MaterialTheme.typography.bodyMedium)
+                                        Text(
+                                            approvedOfficialName,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            fontWeight = FontWeight.Medium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
                                         val sub = listOfNotNull(
                                             enrollment.massarNumber.takeIf { it.isNotBlank() },
                                             enrollment.studentPhone.takeIf { it.isNotBlank() }
@@ -1568,11 +1660,55 @@ fun ProfileAndBadgesTab(
                                             Text(
                                                 sub,
                                                 style = MaterialTheme.typography.bodySmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
                                             )
                                         }
                                     }
                                     Row(verticalAlignment = Alignment.CenterVertically) {
+                                        IconButton(
+                                            onClick = {
+                                                studentToEditName = StudentNameEditTarget(
+                                                    studentId = enrollment.studentId,
+                                                    rosterId = matchingRoster?.id,
+                                                    classId = svtClass.id,
+                                                    massarNumber = enrollment.massarNumber.ifBlank { matchingRoster?.massarNumber.orEmpty() },
+                                                    currentName = approvedOfficialName
+                                                )
+                                            },
+                                            modifier = Modifier
+                                                .minimumInteractiveComponentSize()
+                                                .testTag("edit_student_name_${enrollment.studentId}")
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Filled.Edit,
+                                                contentDescription = stringResource(id = R.string.student_edit_name_title),
+                                                tint = MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                        IconButton(
+                                            onClick = {
+                                                onExportStudentBulletin(
+                                                    svtClass,
+                                                    approvedOfficialName,
+                                                    approvedBulletinIds,
+                                                    enrollment.massarNumber.ifBlank { matchingRoster?.massarNumber.orEmpty() },
+                                                    approvedAvatarUrl
+                                                )
+                                            },
+                                            modifier = Modifier
+                                                .minimumInteractiveComponentSize()
+                                                .testTag("student_bulletin_${enrollment.studentId}")
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Filled.PictureAsPdf,
+                                                contentDescription = stringResource(id = R.string.bulletin_export_button),
+                                                tint = SvtEmeraldPrimary,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
                                         if (matchingRoster != null) {
                                             IconButton(
                                                 onClick = { studentToResetPassword = matchingRoster to enrollment },
@@ -1583,7 +1719,8 @@ fun ProfileAndBadgesTab(
                                                 Icon(
                                                     imageVector = Icons.Filled.Key,
                                                     contentDescription = stringResource(id = R.string.teacher_reset_student_password_btn),
-                                                    tint = MaterialTheme.colorScheme.tertiary
+                                                    tint = MaterialTheme.colorScheme.tertiary,
+                                                    modifier = Modifier.size(18.dp)
                                                 )
                                             }
                                         }
@@ -1596,7 +1733,8 @@ fun ProfileAndBadgesTab(
                                             Icon(
                                                 imageVector = Icons.Filled.LockOpen,
                                                 contentDescription = stringResource(id = R.string.device_lock_reset_button),
-                                                tint = MaterialTheme.colorScheme.primary
+                                                tint = MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier.size(18.dp)
                                             )
                                         }
                                         IconButton(
@@ -1608,7 +1746,8 @@ fun ProfileAndBadgesTab(
                                             Icon(
                                                 imageVector = Icons.Filled.Delete,
                                                 contentDescription = stringResource(id = R.string.teacher_delete_student),
-                                                tint = MaterialTheme.colorScheme.error
+                                                tint = MaterialTheme.colorScheme.error,
+                                                modifier = Modifier.size(18.dp)
                                             )
                                         }
                                     }
@@ -2029,6 +2168,66 @@ fun ProfileAndBadgesTab(
             },
             dismissButton = {
                 TextButton(onClick = { studentToResetPassword = null }) {
+                    Text(stringResource(id = R.string.cancel))
+                }
+            }
+        )
+    }
+
+    studentToEditName?.let { target ->
+        var editedName by remember(target) { mutableStateOf(target.currentName) }
+        val isValid = editedName.trim().length >= 2
+        AlertDialog(
+            onDismissRequest = { studentToEditName = null },
+            title = { Text(stringResource(id = R.string.student_edit_name_title)) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = stringResource(id = R.string.student_edit_name_desc),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedTextField(
+                        value = editedName,
+                        onValueChange = { editedName = it },
+                        label = { Text(stringResource(id = R.string.student_edit_name_label)) },
+                        singleLine = true,
+                        isError = editedName.isNotBlank() && !isValid,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("edit_student_name_input")
+                    )
+                    if (target.massarNumber.isNotBlank()) {
+                        Text(
+                            text = "Massar : ${target.massarNumber}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        if (isValid) {
+                            onEditStudentName(
+                                target.studentId,
+                                target.rosterId,
+                                target.classId,
+                                target.massarNumber,
+                                editedName.trim()
+                            )
+                            studentToEditName = null
+                        }
+                    },
+                    enabled = isValid,
+                    modifier = Modifier.testTag("confirm_edit_student_name_button")
+                ) {
+                    Text(stringResource(id = R.string.profile_save))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { studentToEditName = null }) {
                     Text(stringResource(id = R.string.cancel))
                 }
             }
@@ -4124,3 +4323,12 @@ internal fun TermsOfUseDialog(onDismiss: () -> Unit) {
         }
     )
 }
+
+private data class StudentNameEditTarget(
+    val studentId: String?,
+    val rosterId: String?,
+    val classId: String,
+    val massarNumber: String,
+    val currentName: String
+)
+

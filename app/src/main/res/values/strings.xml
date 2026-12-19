@@ -969,4 +969,72 @@
     <string name="diagram_card_badge">Schéma • %1$d zone(s)</string>
     <string name="diagram_mixed_badge">%1$d QCM • %2$d schéma(s)</string>
     <string name="diagram_default_prompt">Complétez la légende du schéma ci-dessous :</string>
+
+    <!-- Modification du nom de l\'élève -->
+    <string name="student_name_invalid_error">Veuillez saisir un nom complet valide (au moins 2 caractères).</string>
+    <string name="student_name_updated_success">Nom de l\'élève mis à jour : %1$s</string>
+    <string name="student_edit_name_title">Modifier le nom de l\'élève</string>
+    <string name="student_edit_name_desc">Le nouveau nom sera synchronisé dans la liste officielle de la classe et dans l\'inscription de l\'élève.</string>
+    <string name="student_edit_name_label">Nom complet officiel</string>
+
+    <!-- Cours multi-classes -->
+    <string name="resource_min_one_class_error">Sélectionnez au moins une classe pour publier ce cours.</string>
+    <string name="resource_published_classes_success">Cours publié dans %1$d classe(s) avec succès.</string>
+    <string name="resource_target_classes_label">Classes destinataires</string>
+    <string name="resource_publish_to_classes_btn">Publier (%1$d classes)</string>
+
+    <!-- PDF d\'analyse enrichi -->
+    <string name="teacher_ai_pdf_external_analysis_subtitle">Synthèse structurée et tableaux extraits automatiquement</string>
+    <string name="teacher_ai_pdf_prompt_subtitle">Contexte pédagogique transmis pour l\'analyse</string>
+    <string name="pdf_metrics_section_sub">Indicateurs clés calculés à partir des tentatives enregistrées</string>
+    <string name="pdf_kpi_avg_qcm">Moyenne QCM</string>
+    <string name="pdf_kpi_students">Élèves</string>
+    <string name="pdf_kpi_active_sub">Actifs / inscrits</string>
+    <string name="pdf_kpi_success_rate">Taux de réussite</string>
+    <string name="pdf_kpi_struggling">En difficulté</string>
+    <string name="pdf_kpi_error_rate">Taux d\'erreur</string>
+    <string name="pdf_kpi_correct_answers">Bonnes réponses</string>
+    <string name="pdf_kpi_avg_duration">Durée moyenne</string>
+    <string name="pdf_table_classes_title">Tableau 1 — Synthèse par classe</string>
+    <string name="pdf_table_classes_sub">Comparaison des effectifs, moyennes et taux de réussite</string>
+    <string name="pdf_table_students_title">Tableau — Résultats des élèves</string>
+    <string name="pdf_table_students_sub">Classement détaillé, scores et statuts individuels</string>
+    <string name="pdf_table_quizzes_title">Tableau — Performance par QCM</string>
+    <string name="pdf_table_quizzes_sub">Moyennes et nombre de tentatives pour chaque évaluation</string>
+    <string name="pdf_table_weak_questions_title">Tableau — Questions les plus difficiles</string>
+    <string name="pdf_table_weak_questions_sub">Notions à renforcer en priorité lors de la remédiation</string>
+    <string name="pdf_table_quiz_errors_title">Tableau — Analyse des erreurs fréquentes</string>
+    <string name="pdf_table_quiz_errors_sub">Réponses attendues vs confusions les plus fréquentes</string>
+
+    <!-- Bulletin PDF de l\'élève -->
+    <string name="bulletin_export_button">Générer le bulletin PDF</string>
+    <string name="bulletin_pdf_title">Bulletin QCM — %1$s</string>
+    <string name="bulletin_kpi_average">Moyenne générale</string>
+    <string name="bulletin_kpi_passed">QCM réussis</string>
+    <string name="bulletin_kpi_passed_sub">Score ≥ 50 %</string>
+    <string name="bulletin_kpi_failed">QCM échoués</string>
+    <string name="bulletin_kpi_not_taken_sub">Dont %1$d non fait(s)</string>
+    <string name="bulletin_kpi_participation">Participation</string>
+    <string name="bulletin_no_quizzes_msg">Aucun QCM publié pour cette classe pour le moment.</string>
+    <string name="bulletin_status_passed">Réussi</string>
+    <string name="bulletin_status_failed">Échoué</string>
+    <string name="bulletin_status_not_taken_failed">Non fait (Échoué)</string>
+    <string name="bulletin_col_quiz">QCM</string>
+    <string name="bulletin_col_chapter">Chapitre</string>
+    <string name="bulletin_col_score">Note</string>
+    <string name="bulletin_col_date">Date</string>
+    <string name="bulletin_col_status">Statut</string>
+    <string name="bulletin_appreciation_excellent">Excellent travail ! Maîtrise remarquable des notions de SVT évaluées.</string>
+    <string name="bulletin_appreciation_good">Bon ensemble. Poursuivez vos efforts réguliers pour atteindre l\'excellence.</string>
+    <string name="bulletin_appreciation_average">Résultats moyens. Un entraînement plus régulier sur les QCM est conseillé.</string>
+    <string name="bulletin_appreciation_support">Résultats insuffisants. Une remédiation ciblée et la réalisation des QCM manquants sont recommandées.</string>
+    <string name="bulletin_section_summary">1. Bilan synthétique</string>
+    <string name="bulletin_section_summary_sub">Vue d\'ensemble des résultats sur tous les QCM publiés pour la classe</string>
+    <string name="bulletin_section_results">2. Détail de tous les QCM de la classe</string>
+    <string name="bulletin_section_results_sub">Tout QCM non effectué est comptabilisé 0 et considéré comme échoué</string>
+    <string name="bulletin_section_appreciation">3. Appréciation pédagogique et validation</string>
+    <string name="bulletin_section_appreciation_sub">Observations générales basées sur la moyenne pondérée des évaluations</string>
+    <string name="bulletin_not_taken_rule_note">Remarque : %1$d QCM non effectué(s) ont été comptabilisés à 0 et considérés comme échoués dans le calcul de la moyenne.</string>
+    <string name="bulletin_signature_line">Professeur de SVT : %1$s — Signature : ________________________</string>
+    <string name="bulletin_footer_note">Bulletin pédagogique généré par BioTerre SVT • Usage strictement éducatif</string>
 </resources>

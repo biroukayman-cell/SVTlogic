@@ -969,4 +969,72 @@
     <string name="diagram_card_badge">رسم • %1$d منطقة</string>
     <string name="diagram_mixed_badge">%1$d اختيار • %2$d رسم</string>
     <string name="diagram_default_prompt">أتمم تسمية المناطق المحددة على الرسم التالي:</string>
+
+    <!-- تعديل اسم التلميذ -->
+    <string name="student_name_invalid_error">يرجى إدخال اسم كامل صالح (حرفان على الأقل).</string>
+    <string name="student_name_updated_success">تم تحديث اسم التلميذ: %1$s</string>
+    <string name="student_edit_name_title">تعديل اسم التلميذ</string>
+    <string name="student_edit_name_desc">ستتم مزامنة الاسم الجديد في اللائحة الرسمية للقسم وفي سجل تسجيل التلميذ.</string>
+    <string name="student_edit_name_label">الاسم الكامل الرسمي</string>
+
+    <!-- نشر الدروس لعدة أقسام -->
+    <string name="resource_min_one_class_error">اختر قسماً واحداً على الأقل لنشر هذا الدرس.</string>
+    <string name="resource_published_classes_success">تم نشر الدرس في %1$d قسم (أقسام) بنجاح.</string>
+    <string name="resource_target_classes_label">الأقسام المستهدفة</string>
+    <string name="resource_publish_to_classes_btn">نشر (%1$d أقسام)</string>
+
+    <!-- تحسين ملف PDF للتحليل -->
+    <string name="teacher_ai_pdf_external_analysis_subtitle">ملخص منظم وجداول مستخرجة تلقائياً</string>
+    <string name="teacher_ai_pdf_prompt_subtitle">السياق التربوي المرسل للتحليل</string>
+    <string name="pdf_metrics_section_sub">مؤشرات رئيسية محسوبة انطلاقاً من المحاولات المسجلة</string>
+    <string name="pdf_kpi_avg_qcm">معدل الروائز</string>
+    <string name="pdf_kpi_students">التلاميذ</string>
+    <string name="pdf_kpi_active_sub">النشيطون / المسجلون</string>
+    <string name="pdf_kpi_success_rate">نسبة النجاح</string>
+    <string name="pdf_kpi_struggling">متعثرون</string>
+    <string name="pdf_kpi_error_rate">نسبة الخطأ</string>
+    <string name="pdf_kpi_correct_answers">الإجابات الصحيحة</string>
+    <string name="pdf_kpi_avg_duration">متوسط المدة</string>
+    <string name="pdf_table_classes_title">الجدول 1 — ملخص حسب الأقسام</string>
+    <string name="pdf_table_classes_sub">مقارنة الأعداد والمعدلات ونسب النجاح</string>
+    <string name="pdf_table_students_title">جدول — نتائج التلاميذ</string>
+    <string name="pdf_table_students_sub">ترتيب مفصل، نقط وحالات فردية</string>
+    <string name="pdf_table_quizzes_title">جدول — الأداء حسب الرائز</string>
+    <string name="pdf_table_quizzes_sub">المعدلات وعدد المحاولات لكل تقويم</string>
+    <string name="pdf_table_weak_questions_title">جدول — الأسئلة الأكثر صعوبة</string>
+    <string name="pdf_table_weak_questions_sub">المفاهيم التي تستدعي الدعم والمراجعة أولاً</string>
+    <string name="pdf_table_quiz_errors_title">جدول — تحليل الأخطاء الشائعة</string>
+    <string name="pdf_table_quiz_errors_sub">الإجابات المنتظرة مقارنة بأكثر الأخطاء تكراراً</string>
+
+    <!-- بيان النقط PDF للتلميذ -->
+    <string name="bulletin_export_button">إنشاء بيان النقط PDF</string>
+    <string name="bulletin_pdf_title">بيان نقط الروائز — %1$s</string>
+    <string name="bulletin_kpi_average">المعدل العام</string>
+    <string name="bulletin_kpi_passed">الروائز الناجحة</string>
+    <string name="bulletin_kpi_passed_sub">النقطة ≥ 50%</string>
+    <string name="bulletin_kpi_failed">الروائز الراسبة</string>
+    <string name="bulletin_kpi_not_taken_sub">منها %1$d غير منجز</string>
+    <string name="bulletin_kpi_participation">المشاركة</string>
+    <string name="bulletin_no_quizzes_msg">لا يوجد أي رائز منشور لهذا القسم حالياً.</string>
+    <string name="bulletin_status_passed">ناجح</string>
+    <string name="bulletin_status_failed">راسب</string>
+    <string name="bulletin_status_not_taken_failed">غير منجز (راسب)</string>
+    <string name="bulletin_col_quiz">الرائز</string>
+    <string name="bulletin_col_chapter">الفصل</string>
+    <string name="bulletin_col_score">النقطة</string>
+    <string name="bulletin_col_date">التاريخ</string>
+    <string name="bulletin_col_status">الحالة</string>
+    <string name="bulletin_appreciation_excellent">عمل ممتاز! تمكن متميز من مفاهيم علوم الحياة والأرض المقررة.</string>
+    <string name="bulletin_appreciation_good">نتائج جيدة. واصل المجهود المنتظم لبلوغ التميز.</string>
+    <string name="bulletin_appreciation_average">نتائج متوسطة. يُنصح بتدريب أكثر انتظاماً على الروائز.</string>
+    <string name="bulletin_appreciation_support">نتائج غير كافية. يُنصح بدعم تربوي موجه وإنجاز الروائز المتأخرة.</string>
+    <string name="bulletin_section_summary">1. ملخص الأداء</string>
+    <string name="bulletin_section_summary_sub">نظرة عامة على النتائج في جميع الروائز المنشورة للقسم</string>
+    <string name="bulletin_section_results">2. تفاصيل جميع روائز القسم</string>
+    <string name="bulletin_section_results_sub">كل رائز لم ينجزه التلميذ يُحتسب 0 ويُعتبر راسباً</string>
+    <string name="bulletin_section_appreciation">3. التقدير التربوي والمصادقة</string>
+    <string name="bulletin_section_appreciation_sub">ملاحظات عامة مبنية على المعدل العام للتقويمات</string>
+    <string name="bulletin_not_taken_rule_note">ملاحظة: تم احتساب %1$d رائز(روائز) غير منجزة بنقطة 0 واعتبارها راسبة في حساب المعدل العام.</string>
+    <string name="bulletin_signature_line">أستاذ علوم الحياة والأرض: %1$s — التوقيع: ________________________</string>
+    <string name="bulletin_footer_note">بيان تربوي صادر عن تطبيق BioTerre SVT • للاستعمال التعليمي فقط</string>
 </resources>

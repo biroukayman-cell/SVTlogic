@@ -55,6 +55,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.core.AiAnalysisPdfExporter
+import com.example.core.AiPdfKpiItem
+import com.example.core.AiPdfTable
 import com.example.core.AppLanguage
 import com.example.core.ExternalAiAnalysisHelper
 import com.example.core.TeacherAnalyticsLogic
@@ -236,6 +238,96 @@ fun QuizAiErrorsDialog(
         }
     }
 
+    val pdfKpis = remember(analysisInput, errorRatePct) {
+        listOf(
+            AiPdfKpiItem(
+                label = context.getString(R.string.pdf_kpi_avg_qcm),
+                value = "${analysisInput.averagePct}%",
+                subtitle = "${analysisInput.attemptsCount} copie(s)",
+                colorRgb = if (analysisInput.averagePct >= 50) Triple(21, 128, 61) else Triple(185, 28, 28)
+            ),
+            AiPdfKpiItem(
+                label = context.getString(R.string.pdf_kpi_error_rate),
+                value = "$errorRatePct%",
+                subtitle = "${analysisInput.totalFailedAnswers} erreur(s)",
+                colorRgb = Triple(185, 28, 28)
+            ),
+            AiPdfKpiItem(
+                label = context.getString(R.string.pdf_kpi_correct_answers),
+                value = "${analysisInput.totalSucceededAnswers}",
+                subtitle = "${analysisInput.totalQuestions} question(s)",
+                colorRgb = Triple(15, 118, 110)
+            ),
+            AiPdfKpiItem(
+                label = context.getString(R.string.pdf_kpi_avg_duration),
+                value = "${analysisInput.averageDurationSeconds}s",
+                subtitle = analysisInput.level.ifBlank { "SVT" },
+                colorRgb = Triple(29, 78, 216)
+            )
+        )
+    }
+
+    val pdfTables = remember(analysisInput) {
+        buildList {
+            if (analysisInput.questionErrorMetrics.isNotEmpty()) {
+                add(
+                    AiPdfTable(
+                        title = context.getString(R.string.pdf_table_quiz_errors_title),
+                        subtitle = context.getString(R.string.pdf_table_quiz_errors_sub),
+                        headers = listOf("Q#", "Question", "✓ / ✗", "Err.%", "Réponse attendue", "Erreur fréquente"),
+                        rows = analysisInput.questionErrorMetrics.map { q ->
+                            val topWrong = q.commonWrongOptions.firstOrNull()?.let { "${it.optionText} (${it.count})" } ?: "—"
+                            listOf(
+                                "Q${q.questionNumber}",
+                                q.questionText,
+                                "${q.correctCount} / ${q.incorrectCount}",
+                                "${q.errorRatePct}%",
+                                q.correctOptionText.ifBlank { "—" },
+                                topWrong
+                            )
+                        },
+                        columnWeights = listOf(0.45f, 2.0f, 0.7f, 0.6f, 1.3f, 1.45f),
+                        headerColorRgb = Triple(185, 28, 28)
+                    )
+                )
+            }
+            if (analysisInput.studentResults.isNotEmpty()) {
+                add(
+                    AiPdfTable(
+                        title = context.getString(R.string.pdf_table_students_title),
+                        subtitle = context.getString(R.string.pdf_table_students_sub),
+                        headers = listOf("Élève", "Score %", "✓ / ✗", "Durée", "Statut"),
+                        rows = analysisInput.studentResults.sortedByDescending { it.percentage }.map { st ->
+                            val status = when {
+                                st.percentage >= 65 -> "Réussi"
+                                st.percentage >= 50 -> "Moyen"
+                                else -> "Échoué"
+                            }
+                            listOf(
+                                st.studentName,
+                                "${st.percentage}%",
+                                "${st.succeededAnswers} / ${st.failedAnswers}",
+                                "${st.durationSeconds}s",
+                                status
+                            )
+                        },
+                        columnWeights = listOf(2.1f, 0.8f, 0.9f, 0.8f, 1.0f),
+                        headerColorRgb = Triple(29, 78, 216),
+                        statusColumnIndex = 4
+                    )
+                )
+            }
+        }
+    }
+
+    val pdfHeaderPills = remember(analysisInput) {
+        buildList {
+            if (analysisInput.className.isNotBlank()) add(analysisInput.className)
+            if (analysisInput.chapterSvt.isNotBlank()) add(analysisInput.chapterSvt)
+            add("${analysisInput.totalQuestions} questions")
+        }
+    }
+
     val createPdfLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/pdf")
     ) { targetUri ->
@@ -246,14 +338,18 @@ fun QuizAiErrorsDialog(
             metricsTitle = context.getString(R.string.teacher_ai_pdf_metrics_section),
             metricsLines = metricsLines,
             pastedAiAnalysis = pastedAiResponse,
-            promptText = promptText
+            promptText = promptText,
+            metricsSubtitle = context.getString(R.string.pdf_metrics_section_sub),
+            kpis = pdfKpis,
+            extraTables = pdfTables
         )
         AiAnalysisPdfExporter.writePdfToUri(
             context = context,
             targetUri = targetUri,
             documentTitle = docTitle,
             subtitle = metaText,
-            sections = sections
+            sections = sections,
+            headerMetaPills = pdfHeaderPills
         ).onSuccess {
             Toast.makeText(
                 context,
@@ -455,14 +551,18 @@ fun QuizAiErrorsDialog(
                                     metricsTitle = context.getString(R.string.teacher_ai_pdf_metrics_section),
                                     metricsLines = metricsLines,
                                     pastedAiAnalysis = pastedAiResponse,
-                                    promptText = promptText
+                                    promptText = promptText,
+                                    metricsSubtitle = context.getString(R.string.pdf_metrics_section_sub),
+                                    kpis = pdfKpis,
+                                    extraTables = pdfTables
                                 )
                                 AiAnalysisPdfExporter.exportToDownloadsAndGetUri(
                                     context = context,
                                     fileName = fileName,
                                     documentTitle = docTitle,
                                     subtitle = metaText,
-                                    sections = sections
+                                    sections = sections,
+                                    headerMetaPills = pdfHeaderPills
                                 ).onSuccess { result ->
                                     val toastText = if (result.savedToDownloads) {
                                         context.getString(R.string.teacher_ai_pdf_saved, result.fileName)

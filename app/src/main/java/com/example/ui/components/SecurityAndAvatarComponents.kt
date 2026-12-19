@@ -156,6 +156,85 @@ fun ProfileAvatarImage(
 }
 
 @Composable
+fun StudentAvatarBadge(
+    userId: String,
+    avatarUrl: String?,
+    fullName: String,
+    size: androidx.compose.ui.unit.Dp = 36.dp,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val resolvedBitmap by produceState<Bitmap?>(initialValue = null, userId, avatarUrl) {
+        value = if (!avatarUrl.isNullOrBlank() && AvatarStorageHelper.isDataUri(avatarUrl)) {
+            AvatarStorageHelper.decodeDataUriBitmap(avatarUrl)
+        } else {
+            null
+        }
+    }
+    val initials = remember(fullName) {
+        fullName.trim()
+            .split(Regex("\\s+"))
+            .filter { it.isNotEmpty() }
+            .take(2)
+            .joinToString("") { it.first().uppercaseChar().toString() }
+            .ifBlank { "?" }
+    }
+    val badgeShape = androidx.compose.foundation.shape.CircleShape
+    val bgColor = MaterialTheme.colorScheme.primaryContainer
+    val borderColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.25f)
+
+    Box(
+        modifier = modifier
+            .size(size)
+            .clip(badgeShape)
+            .background(bgColor)
+            .border(1.dp, borderColor, badgeShape),
+        contentAlignment = Alignment.Center
+    ) {
+        when {
+            resolvedBitmap != null -> {
+                Image(
+                    bitmap = resolvedBitmap!!.asImageBitmap(),
+                    contentDescription = fullName,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(size)
+                        .clip(badgeShape)
+                )
+            }
+            AvatarStorageHelper.isRemoteHttpUrl(avatarUrl) -> {
+                val imageRequest = remember(avatarUrl, context) {
+                    ImageRequest.Builder(context)
+                        .data(avatarUrl)
+                        .diskCachePolicy(CachePolicy.ENABLED)
+                        .memoryCachePolicy(CachePolicy.ENABLED)
+                        .build()
+                }
+                AsyncImage(
+                    model = imageRequest,
+                    contentDescription = fullName,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(size)
+                        .clip(badgeShape)
+                )
+            }
+            else -> {
+                Text(
+                    text = initials,
+                    style = if (size >= 36.dp) MaterialTheme.typography.labelMedium else MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    maxLines = 1
+                )
+            }
+        }
+    }
+}
+
+@Composable
 fun QuizQuestionImageBanner(
     imageUrl: String,
     contentDescription: String,

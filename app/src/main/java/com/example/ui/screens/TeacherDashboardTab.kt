@@ -110,6 +110,7 @@ import com.example.ui.components.CreateOrEditEstablishmentDialog
 import com.example.ui.components.OrderedStudentListSection
 import com.example.ui.components.QuestionSuccessRatioBar
 import com.example.ui.components.QuizFrequentErrorsDashboardCard
+import com.example.ui.components.StudentAvatarBadge
 import com.example.ui.components.StudentListSortOption
 import com.example.ui.components.StudentQuizAnswersReviewDialog
 import com.example.ui.components.StudentQuizReviewEntry
@@ -153,6 +154,7 @@ fun TeacherDashboardTab(
     currentLanguage: AppLanguage = AppLanguage.FR,
     onAnalyzeQuizErrorsWithAi: (Quiz) -> Unit = {},
     onOpenPendingApprovals: () -> Unit = { onSelectSection(2) },
+    studentAvatars: Map<String, String> = emptyMap(),
     onNavigateToTab: (SvtTab) -> Unit
 ) {
     val filteredClasses = remember(teacherClasses, selectedEstablishmentId) {
@@ -382,6 +384,7 @@ fun TeacherDashboardTab(
                     roster = scopedRoster,
                     quizzes = scopedQuizzes,
                     attempts = scopedAttempts,
+                    studentAvatars = studentAvatars,
                     initialClassFilterId = forcedQcmClassFilterId ?: selectedClassId?.takeIf { it in filteredClassIds },
                     onAnalyzeClassWithAi = { cls ->
                         promptInitialClassId = cls.id
@@ -1013,6 +1016,7 @@ private fun QuestionCountPill(
 @Composable
 private fun StudentQuestionBreakdownRow(
     studentStats: StudentClassQuestionStats,
+    avatarUrl: String? = null,
     onInspectClick: (() -> Unit)? = null
 ) {
     Surface(
@@ -1039,20 +1043,32 @@ private fun StudentQuestionBreakdownRow(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = studentStats.studentName,
-                        style = MaterialTheme.typography.bodySmall,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    StudentAvatarBadge(
+                        userId = studentStats.studentId,
+                        avatarUrl = avatarUrl,
+                        fullName = studentStats.studentName,
+                        size = 30.dp
                     )
-                    if (studentStats.massarNumber.isNotBlank()) {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = studentStats.massarNumber,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            text = studentStats.studentName,
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
+                        if (studentStats.massarNumber.isNotBlank()) {
+                            Text(
+                                text = studentStats.massarNumber,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                     }
                 }
                 Spacer(Modifier.width(8.dp))
@@ -1162,6 +1178,7 @@ private fun TeacherStudentQcmResultsSection(
     roster: List<RosterStudent>,
     quizzes: List<Quiz>,
     attempts: List<QuizAttempt>,
+    studentAvatars: Map<String, String> = emptyMap(),
     initialClassFilterId: String?,
     onAnalyzeClassWithAi: (SvtClass) -> Unit,
     onAnalyzeQuizErrorsWithAi: (Quiz) -> Unit
@@ -1296,6 +1313,7 @@ private fun TeacherStudentQcmResultsSection(
                 ClassGlobalQuestionStatsCard(
                     stats = clsStat,
                     defaultExpanded = classGlobalStats.size == 1,
+                    studentAvatars = studentAvatars,
                     onAnalyzeWithAi = targetClass?.let { cls -> { onAnalyzeClassWithAi(cls) } },
                     onInspectStudent = { studentStat ->
                         val summary = summaryByClassAndStudent["${clsStat.classId}_${studentStat.studentId}"]
@@ -1377,6 +1395,7 @@ private fun TeacherStudentQcmResultsSection(
                 ) { _, studentSummary ->
                     StudentQcmResultCard(
                         summary = studentSummary,
+                        avatarUrl = studentAvatars[studentSummary.studentId],
                         onViewAllAnswers = {
                             reviewTarget = studentSummary to null
                         },
@@ -1414,6 +1433,7 @@ private fun TeacherStudentQcmResultsSection(
 private fun ClassGlobalQuestionStatsCard(
     stats: ClassGlobalQuestionStats,
     defaultExpanded: Boolean,
+    studentAvatars: Map<String, String> = emptyMap(),
     onAnalyzeWithAi: (() -> Unit)? = null,
     onInspectStudent: (StudentClassQuestionStats) -> Unit
 ) {
@@ -1556,6 +1576,7 @@ private fun ClassGlobalQuestionStatsCard(
                     ) { _, st ->
                         StudentQuestionBreakdownRow(
                             studentStats = st,
+                            avatarUrl = studentAvatars[st.studentId],
                             onInspectClick = { onInspectStudent(st) }
                         )
                     }
@@ -1568,6 +1589,7 @@ private fun ClassGlobalQuestionStatsCard(
 @Composable
 private fun StudentQcmResultCard(
     summary: StudentQcmResultSummary,
+    avatarUrl: String? = null,
     onViewAllAnswers: () -> Unit,
     onViewQuizAnswers: (quizId: String) -> Unit
 ) {
@@ -1600,22 +1622,38 @@ private fun StudentQcmResultCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = summary.studentName,
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.Bold
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    StudentAvatarBadge(
+                        userId = summary.studentId,
+                        avatarUrl = avatarUrl,
+                        fullName = summary.studentName,
+                        size = 34.dp
                     )
-                    val infoLine = listOfNotNull(
-                        summary.className.takeIf { it.isNotBlank() },
-                        summary.massarNumber.takeIf { it.isNotBlank() }
-                    ).joinToString(" • ")
-                    if (infoLine.isNotBlank()) {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = infoLine,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            text = summary.studentName,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
+                        val infoLine = listOfNotNull(
+                            summary.className.takeIf { it.isNotBlank() },
+                            summary.massarNumber.takeIf { it.isNotBlank() }
+                        ).joinToString(" • ")
+                        if (infoLine.isNotBlank()) {
+                            Text(
+                                text = infoLine,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                     }
                 }
                 Row(

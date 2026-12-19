@@ -39,12 +39,25 @@ class AppCheckInitTest {
     }
 
     @Test
+    fun `debug build on emulator without harness token uses debug fallback instead of recaptcha`() {
+        val mode = resolveAppCheckMode(
+            isDebugBuild = true,
+            intentDebugToken = null,
+            hasPersistedHarnessToken = false,
+            recaptchaSiteKey = "6Lf-site-key",
+            isEmulator = true
+        )
+        assertEquals(AppCheckProviderMode.DEBUG_FALLBACK, mode)
+    }
+
+    @Test
     fun `release build always uses recaptcha when site key present`() {
         val mode = resolveAppCheckMode(
             isDebugBuild = false,
             intentDebugToken = "should-be-ignored-in-release",
             hasPersistedHarnessToken = true,
-            recaptchaSiteKey = "6Lf-site-key"
+            recaptchaSiteKey = "6Lf-site-key",
+            isEmulator = true
         )
         assertEquals(AppCheckProviderMode.RECAPTCHA, mode)
     }

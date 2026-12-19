@@ -2,6 +2,7 @@ package com.example.core
 
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import android.util.Log
 import com.example.BuildConfig
 import com.google.firebase.FirebaseApp
@@ -35,6 +36,32 @@ internal fun appCheckDiagnosticTag(): String {
     return "mode=${activeAppCheckMode.name}, v=${BuildConfig.VERSION_CODE}"
 }
 
+internal fun isProbablyEmulator(): Boolean {
+    val fingerprint = Build.FINGERPRINT.orEmpty()
+    val model = Build.MODEL.orEmpty()
+    val manufacturer = Build.MANUFACTURER.orEmpty()
+    val brand = Build.BRAND.orEmpty()
+    val device = Build.DEVICE.orEmpty()
+    val product = Build.PRODUCT.orEmpty()
+    val hardware = Build.HARDWARE.orEmpty()
+    return (brand.startsWith("generic") && device.startsWith("generic")) ||
+        fingerprint.startsWith("generic") ||
+        fingerprint.startsWith("unknown") ||
+        fingerprint.contains("emulator", ignoreCase = true) ||
+        hardware.contains("goldfish", ignoreCase = true) ||
+        hardware.contains("ranchu", ignoreCase = true) ||
+        hardware.contains("cutf", ignoreCase = true) ||
+        model.contains("google_sdk", ignoreCase = true) ||
+        model.contains("Emulator", ignoreCase = true) ||
+        model.contains("Android SDK built for", ignoreCase = true) ||
+        manufacturer.contains("Genymotion", ignoreCase = true) ||
+        product.contains("sdk_gphone", ignoreCase = true) ||
+        product.contains("google_sdk", ignoreCase = true) ||
+        product.contains("sdk_x86", ignoreCase = true) ||
+        product.contains("emulator", ignoreCase = true) ||
+        product.contains("simulator", ignoreCase = true)
+}
+
 internal fun clearAppCheckTokenStore(context: Context, persistenceKey: String) {
     runCatching {
         context.getSharedPreferences("$TOKEN_STORE_PREFIX$persistenceKey", Context.MODE_PRIVATE)
@@ -48,10 +75,14 @@ internal fun resolveAppCheckMode(
     isDebugBuild: Boolean,
     intentDebugToken: String?,
     hasPersistedHarnessToken: Boolean,
-    recaptchaSiteKey: String
+    recaptchaSiteKey: String,
+    isEmulator: Boolean = false
 ): AppCheckProviderMode {
     if (isDebugBuild && (!intentDebugToken.isNullOrEmpty() || hasPersistedHarnessToken)) {
         return AppCheckProviderMode.DEBUG_HARNESS
+    }
+    if (isDebugBuild && isEmulator) {
+        return AppCheckProviderMode.DEBUG_FALLBACK
     }
     if (recaptchaSiteKey.isNotBlank()) {
         return AppCheckProviderMode.RECAPTCHA
@@ -96,7 +127,8 @@ fun configureAppCheck(context: Context, intent: Intent?) {
             isDebugBuild = BuildConfig.DEBUG,
             intentDebugToken = debugToken,
             hasPersistedHarnessToken = hasPersistedHarnessToken,
-            recaptchaSiteKey = siteKey
+            recaptchaSiteKey = siteKey,
+            isEmulator = isProbablyEmulator()
         )
         activeAppCheckMode = resolvedMode
 
@@ -125,7 +157,7 @@ fun configureAppCheck(context: Context, intent: Intent?) {
                 Log.d(TAG, "RecaptchaAppCheckProviderFactory installed (debug=${BuildConfig.DEBUG}).")
             }
             AppCheckProviderMode.DEBUG_FALLBACK -> {
-                Log.w(TAG, "No debug token or recaptcha_site_key found; falling back to DebugAppCheckProviderFactory.")
+                Log.d(TAG, "Using DebugAppCheckProviderFactory (debug fallback / emulator).")
                 FirebaseAppCheck.getInstance().installAppCheckProviderFactory(
                     DebugAppCheckProviderFactory.getInstance()
                 )
@@ -172,6 +204,13 @@ fun installAppCheckForSecondaryApp(context: Context, secondaryApp: FirebaseApp) 
                     Context.MODE_PRIVATE
                 ).edit().putString(DEBUG_SECRET_KEY, secret).commit()
             }
+            FirebaseAppCheck.getInstance(secondaryApp).installAppCheckProviderFactory(
+                DebugAppCheckProviderFactory.getInstance()
+            )
+            return
+        }
+
+        if (BuildConfig.DEBUG && isProbablyEmulator()) {
             FirebaseAppCheck.getInstance(secondaryApp).installAppCheckProviderFactory(
                 DebugAppCheckProviderFactory.getInstance()
             )
