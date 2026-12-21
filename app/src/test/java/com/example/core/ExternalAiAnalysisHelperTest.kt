@@ -97,18 +97,21 @@ class ExternalAiAnalysisHelperTest {
 
         val frPrompt = ExternalAiAnalysisHelper.buildClassAnalysisPrompt(input, AppLanguage.FR)
         assertTrue(frPrompt.contains("2 Bac sciences physiques 3"))
-        assertTrue(frPrompt.contains("64%"))
-        assertTrue(frPrompt.contains("42 réussies / 18 échouées"))
+        assertTrue(frPrompt.contains("64 pour cent"))
+        assertTrue(frPrompt.contains("42 bonnes réponses et 18 réponses erronées"))
         assertTrue(frPrompt.contains("Où se déroule la glycolyse ?"))
         assertTrue(frPrompt.contains("Quel est le bilan net en ATP de la glycolyse ?"))
-        assertTrue(frPrompt.contains("étude statistique"))
-        assertTrue(frPrompt.contains("Médiane"))
-        assertTrue(frPrompt.contains("Écart-type"))
+        assertTrue(frPrompt.contains("Analyse statistique"))
+        assertTrue(frPrompt.contains("médiane"))
+        assertTrue(frPrompt.contains("écart-type"))
         assertTrue(frPrompt.contains("Salma El Amrani"))
         assertTrue(frPrompt.contains("Youssef Benali"))
         assertTrue(frPrompt.contains("Hajar Chraibi"))
         assertTrue(frPrompt.contains("français"))
         assertFalse(frPrompt.contains("Ne mentionne aucun nom"))
+        listOf("✓", "✗", "->", ">=", "<", "•", "===", "|", "#", "*").forEach { sym ->
+            assertFalse("Unexpected symbol '$sym' in FR class prompt", frPrompt.contains(sym))
+        }
 
         val arPrompt = ExternalAiAnalysisHelper.buildClassAnalysisPrompt(input, AppLanguage.AR)
         assertTrue(arPrompt.contains("العربية"))
@@ -135,14 +138,17 @@ class ExternalAiAnalysisHelperTest {
 
         val multiPrompt = ExternalAiAnalysisHelper.buildAllClassesAnalysisPrompt(listOf(first, second), AppLanguage.FR)
         assertTrue(multiPrompt.contains("RÉSUMÉ GLOBAL (2 classes)"))
-        assertTrue(multiPrompt.contains("CLASSE 1/2"))
-        assertTrue(multiPrompt.contains("CLASSE 2/2"))
+        assertTrue(multiPrompt.contains("CLASSE 1 SUR 2"))
+        assertTrue(multiPrompt.contains("CLASSE 2 SUR 2"))
         assertTrue(multiPrompt.contains("2 Bac SP 1"))
         assertTrue(multiPrompt.contains("2 Bac SP 2"))
-        assertTrue(multiPrompt.contains("Moyenne QCM inter-classes : 65%"))
-        assertTrue(multiPrompt.contains("84 réussies / 36 échouées"))
+        assertTrue(multiPrompt.contains("Moyenne QCM inter-classes : 65 pour cent"))
+        assertTrue(multiPrompt.contains("84 bonnes réponses et 36 réponses erronées"))
         assertTrue(multiPrompt.contains("avec les noms des élèves"))
         assertTrue(multiPrompt.contains("Salma El Amrani"))
+        listOf("✓", "✗", "->", ">=", "<", "•", "===", "|", "#", "*").forEach { sym ->
+            assertFalse("Unexpected symbol '$sym' in FR all-classes prompt", multiPrompt.contains(sym))
+        }
     }
 
     @Test
@@ -200,11 +206,14 @@ class ExternalAiAnalysisHelperTest {
         assertTrue(prompt.contains("Hérédité humaine"))
         assertTrue(prompt.contains("2 Bac SVT 1"))
         assertTrue(prompt.contains("Statistiques des notes (2 élèves)"))
-        assertTrue(prompt.contains("Nizar Berrada : 80%"))
-        assertTrue(prompt.contains("Amina Tazi : 40%"))
-        assertTrue(prompt.contains("Q3 (73% d'erreur : 11 fausses / 15 réponses"))
+        assertTrue(prompt.contains("Nizar Berrada : score de 80 pour cent"))
+        assertTrue(prompt.contains("Amina Tazi : score de 40 pour cent"))
+        assertTrue(prompt.contains("Question 3 : taux d'erreur de 73 pour cent"))
         assertTrue(prompt.contains("Des parents sains ont un enfant atteint"))
-        assertTrue(prompt.contains("\"Tout individu atteint a un parent atteint\" (8x)"))
+        assertTrue(prompt.contains("Tout individu atteint a un parent atteint (choisie 8 fois)"))
         assertTrue(prompt.contains("Un enfant malade né de deux parents sains"))
+        listOf("✓", "✗", "->", ">=", "<", "•", "===", "|", "#", "*").forEach { sym ->
+            assertFalse("Unexpected symbol '$sym' in quiz errors prompt", prompt.contains(sym))
+        }
     }
 }

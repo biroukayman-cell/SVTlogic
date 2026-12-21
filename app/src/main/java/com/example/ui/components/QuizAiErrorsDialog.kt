@@ -233,7 +233,7 @@ fun QuizAiErrorsDialog(
             if (analysisInput.chapterSvt.isNotBlank()) add("Chapitre : ${analysisInput.chapterSvt}")
             add(metaText)
             analysisInput.questionErrorMetrics.take(6).forEach { q ->
-                add("• Q${q.questionNumber} (${q.errorRatePct}% erreur) : ${q.questionText}")
+                add("Question ${q.questionNumber} (${q.errorRatePct} % d'erreur) : ${q.questionText}")
             }
         }
     }
@@ -260,7 +260,7 @@ fun QuizAiErrorsDialog(
             ),
             AiPdfKpiItem(
                 label = context.getString(R.string.pdf_kpi_avg_duration),
-                value = "${analysisInput.averageDurationSeconds}s",
+                value = "${analysisInput.averageDurationSeconds} s",
                 subtitle = analysisInput.level.ifBlank { "SVT" },
                 colorRgb = Triple(29, 78, 216)
             )
@@ -274,19 +274,19 @@ fun QuizAiErrorsDialog(
                     AiPdfTable(
                         title = context.getString(R.string.pdf_table_quiz_errors_title),
                         subtitle = context.getString(R.string.pdf_table_quiz_errors_sub),
-                        headers = listOf("Q#", "Question", "✓ / ✗", "Err.%", "Réponse attendue", "Erreur fréquente"),
+                        headers = listOf("N°", "Question", "Justes / Fausses", "Taux erreur", "Réponse attendue", "Erreur fréquente"),
                         rows = analysisInput.questionErrorMetrics.map { q ->
-                            val topWrong = q.commonWrongOptions.firstOrNull()?.let { "${it.optionText} (${it.count})" } ?: "—"
+                            val topWrong = q.commonWrongOptions.firstOrNull()?.let { "${it.optionText} (${it.count} fois)" } ?: "Aucune"
                             listOf(
                                 "Q${q.questionNumber}",
                                 q.questionText,
                                 "${q.correctCount} / ${q.incorrectCount}",
                                 "${q.errorRatePct}%",
-                                q.correctOptionText.ifBlank { "—" },
+                                q.correctOptionText.ifBlank { "Non renseigné" },
                                 topWrong
                             )
                         },
-                        columnWeights = listOf(0.45f, 2.0f, 0.7f, 0.6f, 1.3f, 1.45f),
+                        columnWeights = listOf(0.42f, 1.9f, 0.95f, 0.72f, 1.25f, 1.4f),
                         headerColorRgb = Triple(185, 28, 28)
                     )
                 )
@@ -296,7 +296,7 @@ fun QuizAiErrorsDialog(
                     AiPdfTable(
                         title = context.getString(R.string.pdf_table_students_title),
                         subtitle = context.getString(R.string.pdf_table_students_sub),
-                        headers = listOf("Élève", "Score %", "✓ / ✗", "Durée", "Statut"),
+                        headers = listOf("Élève", "Score", "Justes / Fausses", "Durée", "Statut"),
                         rows = analysisInput.studentResults.sortedByDescending { it.percentage }.map { st ->
                             val status = when {
                                 st.percentage >= 65 -> "Réussi"
@@ -307,11 +307,11 @@ fun QuizAiErrorsDialog(
                                 st.studentName,
                                 "${st.percentage}%",
                                 "${st.succeededAnswers} / ${st.failedAnswers}",
-                                "${st.durationSeconds}s",
+                                "${st.durationSeconds} s",
                                 status
                             )
                         },
-                        columnWeights = listOf(2.1f, 0.8f, 0.9f, 0.8f, 1.0f),
+                        columnWeights = listOf(2.0f, 0.75f, 1.05f, 0.8f, 1.0f),
                         headerColorRgb = Triple(29, 78, 216),
                         statusColumnIndex = 4
                     )

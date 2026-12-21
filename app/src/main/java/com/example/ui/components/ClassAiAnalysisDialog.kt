@@ -149,10 +149,10 @@ fun ClassAiAnalysisDialog(
             val qRate = if (totalAns > 0) ((totalOk.toDouble() / totalAns) * 100.0).roundToInt() else 0
             buildList {
                 add("Classes analysées : ${analysisInputs.joinToString(", ") { it.className }}")
-                add("Élèves suivis : $totalStudents (Actifs QCM : $activeStudents)")
-                add("Moyenne QCM : $avgPct% • Réussite questions : $qRate% ($totalOk✓ / $totalKo✗)")
+                add("Élèves suivis : $totalStudents élèves, dont $activeStudents actifs sur les QCM")
+                add("Moyenne QCM : $avgPct % — Réussite aux questions : $qRate % ($totalOk bonnes réponses, $totalKo réponses erronées)")
                 analysisInputs.forEach { inp ->
-                    add("• ${inp.className} : moy. ${inp.classAveragePct}%, ${inp.totalSucceededQuestions}✓ / ${inp.totalFailedQuestions}✗ (${inp.questionSuccessRatePct}%)")
+                    add("${inp.className} : moyenne ${inp.classAveragePct} %, ${inp.totalSucceededQuestions} bonnes réponses, ${inp.totalFailedQuestions} réponses erronées (${inp.questionSuccessRatePct} % de réussite)")
                 }
             }
         }
@@ -185,13 +185,13 @@ fun ClassAiAnalysisDialog(
                 AiPdfKpiItem(
                     label = context.getString(R.string.pdf_kpi_success_rate),
                     value = "$qRate%",
-                    subtitle = "$totalOk ✓ / $totalKo ✗",
+                    subtitle = "$totalOk justes / $totalKo fausses",
                     colorRgb = Triple(15, 118, 110)
                 ),
                 AiPdfKpiItem(
                     label = context.getString(R.string.pdf_kpi_struggling),
                     value = "${analysisInputs.sumOf { it.strugglingStudentsCount }}",
-                    subtitle = "${analysisInputs.sumOf { it.inactiveStudentsCount }} inactif(s)",
+                    subtitle = "${analysisInputs.sumOf { it.inactiveStudentsCount }} sans copie",
                     colorRgb = Triple(180, 108, 12)
                 )
             )
@@ -205,7 +205,7 @@ fun ClassAiAnalysisDialog(
                     AiPdfTable(
                         title = context.getString(R.string.pdf_table_classes_title),
                         subtitle = context.getString(R.string.pdf_table_classes_sub),
-                        headers = listOf("Classe", "Niveau", "Élèves", "Actifs", "Moy.", "✓ / ✗", "Statut"),
+                        headers = listOf("Classe", "Niveau", "Élèves", "Actifs", "Moyenne", "Justes / Fausses", "Statut"),
                         rows = analysisInputs.map { inp ->
                             val status = when {
                                 inp.classAveragePct >= 65 -> "Excellent"
@@ -214,7 +214,7 @@ fun ClassAiAnalysisDialog(
                             }
                             listOf(
                                 inp.className,
-                                inp.level.ifBlank { "—" },
+                                inp.level.ifBlank { "Non précisé" },
                                 "${inp.totalStudentsCount}",
                                 "${inp.activeQcmStudentsCount}",
                                 "${inp.classAveragePct}%",
@@ -222,7 +222,7 @@ fun ClassAiAnalysisDialog(
                                 status
                             )
                         },
-                        columnWeights = listOf(1.6f, 1.0f, 0.7f, 0.7f, 0.7f, 0.9f, 1.1f),
+                        columnWeights = listOf(1.5f, 1.0f, 0.65f, 0.65f, 0.8f, 1.1f, 1.05f),
                         headerColorRgb = Triple(15, 118, 110),
                         statusColumnIndex = 6
                     )
@@ -238,7 +238,7 @@ fun ClassAiAnalysisDialog(
                     }
                     listOf(
                         st.studentName,
-                        st.massarNumber.ifBlank { "—" },
+                        st.massarNumber.ifBlank { "Non renseigné" },
                         inp.className,
                         "${st.quizzesTakenCount}/${st.totalClassQuizzesCount}",
                         "${st.overallPercentage}%",
@@ -252,9 +252,9 @@ fun ClassAiAnalysisDialog(
                     AiPdfTable(
                         title = context.getString(R.string.pdf_table_students_title),
                         subtitle = context.getString(R.string.pdf_table_students_sub),
-                        headers = listOf("Élève", "Massar", "Classe", "QCM", "Moy.", "✓/✗", "Statut"),
+                        headers = listOf("Élève", "Massar", "Classe", "QCM", "Moyenne", "Justes / Fausses", "Statut"),
                         rows = studentRows.take(120),
-                        columnWeights = listOf(1.9f, 1.0f, 1.0f, 0.65f, 0.65f, 0.75f, 0.95f),
+                        columnWeights = listOf(1.8f, 1.0f, 0.95f, 0.6f, 0.7f, 1.0f, 0.9f),
                         headerColorRgb = Triple(29, 78, 216),
                         statusColumnIndex = 6
                     )
@@ -270,7 +270,7 @@ fun ClassAiAnalysisDialog(
                     }
                     listOf(
                         q.quizTitle,
-                        q.chapterSvt.ifBlank { "—" },
+                        q.chapterSvt.ifBlank { "SVT" },
                         inp.className,
                         "${q.attemptsCount}",
                         "${q.averagePct}%",
@@ -284,9 +284,9 @@ fun ClassAiAnalysisDialog(
                     AiPdfTable(
                         title = context.getString(R.string.pdf_table_quizzes_title),
                         subtitle = context.getString(R.string.pdf_table_quizzes_sub),
-                        headers = listOf("QCM", "Chapitre", "Classe", "Copies", "Moy.", "✓/✗", "Statut"),
+                        headers = listOf("QCM", "Chapitre", "Classe", "Copies", "Moyenne", "Justes / Fausses", "Statut"),
                         rows = quizRows.take(60),
-                        columnWeights = listOf(2.0f, 1.1f, 0.9f, 0.65f, 0.65f, 0.75f, 1.0f),
+                        columnWeights = listOf(1.9f, 1.0f, 0.9f, 0.6f, 0.75f, 1.0f, 0.95f),
                         headerColorRgb = Triple(180, 83, 9),
                         statusColumnIndex = 6
                     )
@@ -300,7 +300,7 @@ fun ClassAiAnalysisDialog(
                     AiPdfTable(
                         title = context.getString(R.string.pdf_table_weak_questions_title),
                         subtitle = context.getString(R.string.pdf_table_weak_questions_sub),
-                        headers = listOf("QCM", "Question", "✓", "✗", "Réussite"),
+                        headers = listOf("QCM", "Question", "Justes", "Fausses", "Réussite"),
                         rows = weakQuestions.map { w ->
                             listOf(
                                 w.quizTitle,
@@ -310,7 +310,7 @@ fun ClassAiAnalysisDialog(
                                 "${w.successRatePct}%"
                             )
                         },
-                        columnWeights = listOf(1.3f, 2.7f, 0.5f, 0.5f, 0.8f),
+                        columnWeights = listOf(1.25f, 2.55f, 0.65f, 0.65f, 0.8f),
                         headerColorRgb = Triple(185, 28, 28)
                     )
                 )

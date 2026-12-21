@@ -17,9 +17,13 @@ import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import android.text.Layout
+import android.text.SpannableString
+import android.text.Spanned
 import android.text.StaticLayout
 import android.text.TextDirectionHeuristics
 import android.text.TextPaint
+import android.text.style.ForegroundColorSpan
+import android.text.style.StyleSpan
 import androidx.core.content.FileProvider
 import com.example.R
 import java.io.File
@@ -56,10 +60,28 @@ data class AiPdfSection(
     val parseMarkdownBlocks: Boolean = false
 )
 
+enum class AiBlockTone {
+    NEUTRAL,
+    POSITIVE,
+    WARNING,
+    CRITICAL,
+    ACTION,
+    SUMMARY
+}
+
 sealed class AiMarkdownBlock {
-    data class Heading(val level: Int, val text: String) : AiMarkdownBlock()
+    data class Heading(
+        val level: Int,
+        val text: String,
+        val tone: AiBlockTone = AiBlockTone.NEUTRAL
+    ) : AiMarkdownBlock()
     data class Bullet(val text: String) : AiMarkdownBlock()
     data class Paragraph(val text: String) : AiMarkdownBlock()
+    data class Callout(
+        val label: String,
+        val text: String,
+        val tone: AiBlockTone = AiBlockTone.WARNING
+    ) : AiMarkdownBlock()
     data class Table(val headers: List<String>, val rows: List<List<String>>) : AiMarkdownBlock()
 }
 
@@ -99,8 +121,9 @@ object AiAnalysisPdfExporter {
     }
 
     /**
-     * Parses free-form / Markdown text (headings, bullets, and pipe-delimited tables)
-     * into structured blocks so pasted AI analyses render cleanly inside the PDF.
+     * Parses free-form pasted AI text (Markdown or plain symbol-free structured text)
+     * into headings, thematic sub-headings, callouts, bullets, paragraphs, and tables
+     * so every paragraph and section stands out clearly in size and color inside the PDF.
      */
     fun parseMarkdownBlocks(rawText: String): List<AiMarkdownBlock> {
         val lines = rawText.replace("\r\n", "\n").split('\n')
@@ -108,12 +131,12 @@ object AiAnalysisPdfExporter {
         var i = 0
         while (i < lines.size) {
             val trimmed = lines[i].trim()
-            if (trimmed.isEmpty()) {
+            if (trimmed.isEmpty() || isDecorativeDivider(trimmed)) {
                 i++
                 continue
             }
 
-            // Detect Markdown table: header row with '|' followed by separator row '---|---'
+            // 1. Markdown pipe table: header row with '|' followed by separator row '---|---'
             if (trimmed.contains('|') && i + 1 < lines.size && isMarkdownTableSeparator(lines[i + 1])) {
                 val headers = splitMarkdownTableRow(trimmed)
                 i += 2
@@ -123,12 +146,7 @@ object AiAnalysisPdfExporter {
                     if (rowLine.isEmpty() || !rowLine.contains('|')) break
                     val cells = splitMarkdownTableRow(rowLine)
                     if (cells.isNotEmpty()) {
-                        val normalized = if (cells.size < headers.size) {
-                            cells + List(headers.size - cells.size) { "" }
-                        } else {
-                            cells.take(headers.size)
-                        }
-                        rows.add(normalized)
+                        rows.add(normalizeTableRow(cells, headers.size))
                     }
                     i++
                 }
@@ -138,29 +156,210 @@ object AiAnalysisPdfExporter {
                 continue
             }
 
-            when {
-                trimmed.startsWith("### ") -> blocks.add(
-                    AiMarkdownBlock.Heading(3, stripInlineMarkdown(trimmed.removePrefix("### ").trim()))
-                )
-                trimmed.startsWith("## ") -> blocks.add(
-                    AiMarkdownBlock.Heading(2, stripInlineMarkdown(trimmed.removePrefix("## ").trim()))
-                )
-                trimmed.startsWith("# ") -> blocks.add(
-                    AiMarkdownBlock.Heading(1, stripInlineMarkdown(trimmed.removePrefix("# ").trim()))
-                )
-                trimmed.startsWith("- ") || trimmed.startsWith("* ") || trimmed.startsWith("• ") -> blocks.add(
-                    AiMarkdownBlock.Bullet(stripInlineMarkdown(trimmed.drop(2).trim()))
-                )
-                Regex("^\\d+\\.\\s+.*").matches(trimmed) -> blocks.add(
-                    AiMarkdownBlock.Bullet(stripInlineMarkdown(trimmed))
-                )
-                else -> blocks.add(
-                    AiMarkdownBlock.Paragraph(stripInlineMarkdown(trimmed))
-                )
+            // 2. Semicolon-separated structured table (from symbol-free prompt format)
+            if (trimmed.count { it == ';' } >= 2 && i + 1 < lines.size) {
+                val headerCells = splitSemicolonRow(trimmed)
+                val nextCells = splitSemicolonRow(lines[i + 1].trim())
+                if (headerCells.size >= 3 && nextCells.size >= 2 &&
+                    !trimmed.endsWith('.') && headerCells.all { it.length <= 48 }
+                ) {
+                    val rows = mutableListOf<List<String>>()
+                    i++
+                    while (i < lines.size) {
+                        val rowLine = lines[i].trim()
+                        if (rowLine.isEmpty() || rowLine.count { it == ';' } < 1) break
+                        val cells = splitSemicolonRow(rowLine)
+                        if (cells.size < 2) break
+                        rows.add(normalizeTableRow(cells, headerCells.size))
+                        i++
+                    }
+                    if (rows.isNotEmpty()) {
+                        blocks.add(AiMarkdownBlock.Table(headers = headerCells, rows = rows))
+                        continue
+                    }
+                }
             }
+
+            val cleaned = stripInlineMarkdown(trimmed)
+            if (cleaned.isEmpty()) {
+                i++
+                continue
+            }
+
+            // 3. Explicit Markdown headings
+            when {
+                trimmed.startsWith("### ") -> {
+                    val h = stripInlineMarkdown(trimmed.removePrefix("### ").trim())
+                    blocks.add(AiMarkdownBlock.Heading(3, h, detectBlockTone(h)))
+                    i++
+                    continue
+                }
+                trimmed.startsWith("## ") -> {
+                    val h = stripInlineMarkdown(trimmed.removePrefix("## ").trim())
+                    blocks.add(AiMarkdownBlock.Heading(2, h, detectBlockTone(h)))
+                    i++
+                    continue
+                }
+                trimmed.startsWith("# ") -> {
+                    val h = stripInlineMarkdown(trimmed.removePrefix("# ").trim())
+                    blocks.add(AiMarkdownBlock.Heading(1, h, detectBlockTone(h)))
+                    i++
+                    continue
+                }
+            }
+
+            // 4. Callout boxes ("Remarque importante : ...", "Priorité : ...", "Objectif : ...")
+            val callout = tryParseCallout(cleaned)
+            if (callout != null) {
+                blocks.add(callout)
+                i++
+                continue
+            }
+
+            // 5. Bullet lines
+            if (trimmed.startsWith("- ") || trimmed.startsWith("* ") || trimmed.startsWith("• ")) {
+                blocks.add(AiMarkdownBlock.Bullet(stripInlineMarkdown(trimmed.drop(2).trim())))
+                i++
+                continue
+            }
+
+            // 6. Plain numbered section headings ("1. Synthèse générale", "2. Analyse statistique")
+            val numberedMatch = Regex("^(\\d{1,2})[.)]\\s+(.+)$").matchEntire(cleaned)
+            if (numberedMatch != null) {
+                val body = numberedMatch.groupValues[2].trim()
+                val looksLikeHeading = body.length <= 92 && !body.endsWith(".")
+                if (looksLikeHeading) {
+                    blocks.add(AiMarkdownBlock.Heading(1, cleaned, detectBlockTone(body)))
+                } else {
+                    blocks.add(AiMarkdownBlock.Bullet(cleaned))
+                }
+                i++
+                continue
+            }
+
+            // 7. Major uppercase/class label headings ("CLASSE 1 SUR 3 :", "RÉSUMÉ GLOBAL :")
+            if (isMajorPlainHeading(cleaned)) {
+                blocks.add(AiMarkdownBlock.Heading(1, cleaned.trimEnd(':').trim(), detectBlockTone(cleaned)))
+                i++
+                continue
+            }
+
+            // 8. Standalone thematic sub-headings ("Points forts :", "Plan de remédiation :")
+            if (isPlainSubHeading(cleaned)) {
+                val cleanSub = cleaned.trimEnd(':').trim()
+                blocks.add(AiMarkdownBlock.Heading(2, cleanSub, detectBlockTone(cleanSub)))
+                i++
+                continue
+            }
+
+            // 9. Standard paragraph
+            blocks.add(AiMarkdownBlock.Paragraph(cleaned))
             i++
         }
         return blocks
+    }
+
+    private fun normalizeTableRow(cells: List<String>, targetSize: Int): List<String> {
+        return if (cells.size < targetSize) {
+            cells + List(targetSize - cells.size) { "" }
+        } else {
+            cells.take(targetSize)
+        }
+    }
+
+    private fun isDecorativeDivider(line: String): Boolean {
+        val noSpaces = line.replace(" ", "")
+        return noSpaces.length >= 3 && noSpaces.all { it == '=' || it == '-' || it == '_' || it == '*' }
+    }
+
+    private fun isMajorPlainHeading(line: String): Boolean {
+        val clean = line.trim().trimEnd(':').trim()
+        if (clean.length !in 4..78) return false
+        val upper = clean.uppercase(Locale.ROOT)
+        return upper.startsWith("CLASSE ") ||
+            upper.startsWith("CLASS ") ||
+            upper.startsWith("RÉSUMÉ GLOBAL") ||
+            upper.startsWith("RESUME GLOBAL") ||
+            upper.startsWith("BILAN GLOBAL") ||
+            upper.startsWith("GLOBAL SUMMARY") ||
+            clean.startsWith("القسم ") ||
+            clean.startsWith("الملخص العام")
+    }
+
+    private fun isPlainSubHeading(line: String): Boolean {
+        if (line.length > 82 || line.length < 4) return false
+        val endsWithColon = line.endsWith(":")
+        val withoutColon = line.trimEnd(':').trim()
+        val tone = detectBlockTone(withoutColon)
+        if (endsWithColon && !withoutColon.contains(". ")) return true
+        return tone != AiBlockTone.NEUTRAL && !line.endsWith(".") && line.split(" ").size <= 9
+    }
+
+    private fun tryParseCallout(line: String): AiMarkdownBlock.Callout? {
+        val colonIdx = line.indexOf(':')
+        if (colonIdx <= 1 || colonIdx > 32) return null
+        val label = line.substring(0, colonIdx).trim()
+        val body = line.substring(colonIdx + 1).trim()
+        if (body.length < 12) return null
+        val lower = label.lowercase(Locale.ROOT)
+        val tone = when {
+            lower.startsWith("priorit") || lower.startsWith("alerte") ||
+                lower.startsWith("attention") || lower.startsWith("vigilance") ||
+                lower.startsWith("أولوية") || lower.startsWith("تنبيه") -> AiBlockTone.CRITICAL
+            lower.startsWith("important") || lower.startsWith("remarque") ||
+                lower.startsWith("observation") || lower.startsWith("note") ||
+                lower.startsWith("à retenir") || lower.startsWith("a retenir") ||
+                lower.startsWith("key takeaway") || lower.startsWith("ملاحظة") -> AiBlockTone.WARNING
+            lower.startsWith("objectif") || lower.startsWith("conseil") ||
+                lower.startsWith("action") || lower.startsWith("objective") ||
+                lower.startsWith("tip") || lower.startsWith("الهدف") -> AiBlockTone.ACTION
+            lower.startsWith("conclusion") || lower.startsWith("bilan") ||
+                lower.startsWith("خلاصة") -> AiBlockTone.SUMMARY
+            else -> return null
+        }
+        return AiMarkdownBlock.Callout(label = label, text = body, tone = tone)
+    }
+
+    internal fun detectBlockTone(text: String): AiBlockTone {
+        val lower = text.lowercase(Locale.ROOT)
+        return when {
+            lower.contains("point fort") || lower.contains("points forts") ||
+                lower.contains("acquis") || lower.contains("réussi") || lower.contains("reussi") ||
+                lower.contains("maîtrise satisfaisante") || lower.contains("maitrise satisfaisante") ||
+                lower.contains("groupe avancé") || lower.contains("strength") ||
+                lower.contains("high mastery") || lower.contains("نقاط القوة") ||
+                lower.contains("التمكن الجيد") -> AiBlockTone.POSITIVE
+            lower.contains("lacune") || lower.contains("difficulté") || lower.contains("difficulte") ||
+                lower.contains("erreur") || lower.contains("échou") || lower.contains("echou") ||
+                lower.contains("prioritaire") || lower.contains("en difficulté") ||
+                lower.contains("sans copie") || lower.contains("inactif") ||
+                lower.contains("gap") || lower.contains("struggling") || lower.contains("weak") ||
+                lower.contains("الثغرات") || lower.contains("الصعوبات") || lower.contains("الأخطاء") -> AiBlockTone.CRITICAL
+            lower.contains("consolider") || lower.contains("intermédiaire") || lower.contains("intermediaire") ||
+                lower.contains("moyen") || lower.contains("vigilance") || lower.contains("attention") ||
+                lower.contains("amélioration") || lower.contains("amelioration") ||
+                lower.contains("consolidation") || lower.contains("المتوسطة") -> AiBlockTone.WARNING
+            lower.contains("remédiation") || lower.contains("remediation") ||
+                lower.contains("recommandation") || lower.contains("plan d'action") ||
+                lower.contains("objectif") || lower.contains("suivi") || lower.contains("piste") ||
+                lower.contains("action") || lower.contains("stratégie") ||
+                lower.contains("توصيات") || lower.contains("معالجة") || lower.contains("أهداف") -> AiBlockTone.ACTION
+            lower.contains("synthèse") || lower.contains("synthese") || lower.contains("bilan") ||
+                lower.contains("statistique") || lower.contains("comparative") ||
+                lower.contains("conclusion") || lower.contains("résumé") || lower.contains("resume") ||
+                lower.contains("summary") || lower.contains("conclusion") || lower.contains("statistical") ||
+                lower.contains("ملخص") || lower.contains("إحصائي") || lower.contains("خلاصة") -> AiBlockTone.SUMMARY
+            else -> AiBlockTone.NEUTRAL
+        }
+    }
+
+    private fun toneRgb(tone: AiBlockTone): Triple<Int, Int, Int> = when (tone) {
+        AiBlockTone.POSITIVE -> Triple(21, 128, 61)   // Emerald green
+        AiBlockTone.CRITICAL -> Triple(185, 28, 28)   // Crimson red
+        AiBlockTone.WARNING -> Triple(180, 108, 12)   // Warm amber
+        AiBlockTone.ACTION -> Triple(29, 78, 216)     // Royal blue
+        AiBlockTone.SUMMARY -> Triple(79, 70, 229)    // Indigo
+        AiBlockTone.NEUTRAL -> Triple(15, 118, 110)   // Deep teal
     }
 
     private fun isMarkdownTableSeparator(line: String): Boolean {
@@ -180,11 +379,25 @@ object AiAnalysisPdfExporter {
             .map { stripInlineMarkdown(it.trim()) }
     }
 
+    private fun splitSemicolonRow(line: String): List<String> {
+        return line.trim()
+            .trimEnd(';')
+            .split(';')
+            .map { stripInlineMarkdown(it.trim()) }
+    }
+
     private fun stripInlineMarkdown(text: String): String {
         return text
             .replace(Regex("\\*\\*(.*?)\\*\\*"), "$1")
             .replace(Regex("__(.*?)__"), "$1")
             .replace(Regex("`(.*?)`"), "$1")
+            .replace(Regex("[✓✔☑]"), "Réussi ")
+            .replace(Regex("[✗✘✕✖]"), "Échoué ")
+            .replace(Regex("[→➔➜⟶]"), " : ")
+            .replace(Regex("[•▪▸►◆◇★☆]"), "")
+            .replace(Regex("[📊📈📉🎯⚠✅❌📌🔹🔸💡📋📝🔍🏆👥👤🧠📚]"), "")
+            .replace(Regex("={3,}"), "")
+            .replace(Regex("\\s{2,}"), " ")
             .trim()
     }
 
@@ -544,7 +757,7 @@ object AiAnalysisPdfExporter {
                     val cardCount = rowItems.size
                     val gap = 8f
                     val cardW = (contentWidth - gap * (cardCount - 1)) / cardCount
-                    val cardH = 54f
+                    val cardH = 58f
                     ensureSpace(cardH + 10f)
                     rowItems.forEachIndexed { idx, kpi ->
                         val left = MARGIN_X + idx * (cardW + gap)
@@ -569,67 +782,215 @@ object AiAnalysisPdfExporter {
             // Render body lines (either markdown-parsed or clean paragraphs/bullets)
             if (section.bodyLines.isNotEmpty()) {
                 if (section.parseMarkdownBlocks) {
+                    // Compact semantic color legend strip for quick visual reading
+                    ensureSpace(24f)
+                    cursorY = drawColorLegendStrip(canvas, cursorY, contentWidth) + 8f
+
                     val blocks = parseMarkdownBlocks(section.bodyLines.joinToString("\n"))
+                    var activeTone = AiBlockTone.NEUTRAL
+                    var activeRgb = section.accentColorRgb
+                    var paragraphIndex = 0
+                    var tableCountInAnalysis = 0
+
                     for (block in blocks) {
                         when (block) {
                             is AiMarkdownBlock.Heading -> {
-                                val hPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-                                    color = if (block.level <= 2) accentColor else TEXT_PRIMARY
-                                    textSize = when (block.level) {
-                                        1 -> 11.2f
-                                        2 -> 10.4f
-                                        else -> 9.8f
-                                    }
-                                    typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                                activeTone = if (block.tone != AiBlockTone.NEUTRAL) block.tone else {
+                                    if (block.level == 1) AiBlockTone.SUMMARY else activeTone
                                 }
-                                val hLayout = buildTextLayout(block.text, hPaint, contentWidth - 16)
-                                ensureSpace(hLayout.height + 10f)
-                                cursorY += 4f
+                                activeRgb = toneRgb(activeTone)
+                                val (hr, hg, hb) = activeRgb
+                                val hColor = Color.rgb(hr, hg, hb)
+
+                                when (block.level) {
+                                    1 -> {
+                                        val hPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+                                            color = hColor
+                                            textSize = 11.8f
+                                            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                                        }
+                                        val hLayout = buildTextLayout(block.text, hPaint, contentWidth - 26)
+                                        val boxH = hLayout.height + 14f
+                                        ensureSpace(boxH + 22f)
+                                        cursorY += 8f
+                                        val bg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(24, hr, hg, hb) }
+                                        val border = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                                            color = Color.argb(85, hr, hg, hb)
+                                            style = Paint.Style.STROKE
+                                            strokeWidth = 0.8f
+                                        }
+                                        val bar = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = hColor }
+                                        val rect = RectF(MARGIN_X + 2f, cursorY, PAGE_WIDTH - MARGIN_X - 2f, cursorY + boxH)
+                                        canvas.drawRoundRect(rect, 6f, 6f, bg)
+                                        canvas.drawRoundRect(rect, 6f, 6f, border)
+                                        canvas.drawRoundRect(
+                                            RectF(MARGIN_X + 2f, cursorY, MARGIN_X + 7f, cursorY + boxH),
+                                            3f, 3f, bar
+                                        )
+                                        canvas.save()
+                                        canvas.translate(MARGIN_X + 15f, cursorY + 7f)
+                                        hLayout.draw(canvas)
+                                        canvas.restore()
+                                        cursorY += boxH + 7f
+                                        paragraphIndex = 0
+                                    }
+                                    2 -> {
+                                        val hPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+                                            color = hColor
+                                            textSize = 10.2f
+                                            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                                        }
+                                        val hLayout = buildTextLayout(block.text, hPaint, contentWidth - 24)
+                                        val pillH = hLayout.height + 8f
+                                        ensureSpace(pillH + 14f)
+                                        cursorY += 5f
+                                        val pillBg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(18, hr, hg, hb) }
+                                        val rect = RectF(MARGIN_X + 6f, cursorY, PAGE_WIDTH - MARGIN_X - 6f, cursorY + pillH)
+                                        canvas.drawRoundRect(rect, 4f, 4f, pillBg)
+                                        val ulPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                                            color = Color.argb(150, hr, hg, hb)
+                                            strokeWidth = 1.1f
+                                        }
+                                        canvas.drawLine(MARGIN_X + 6f, cursorY + pillH, PAGE_WIDTH - MARGIN_X - 6f, cursorY + pillH, ulPaint)
+                                        canvas.save()
+                                        canvas.translate(MARGIN_X + 13f, cursorY + 4f)
+                                        hLayout.draw(canvas)
+                                        canvas.restore()
+                                        cursorY += pillH + 5f
+                                        paragraphIndex = 0
+                                    }
+                                    else -> {
+                                        val hPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+                                            color = hColor
+                                            textSize = 9.5f
+                                            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                                        }
+                                        val hLayout = buildTextLayout(block.text, hPaint, contentWidth - 22)
+                                        ensureSpace(hLayout.height + 10f)
+                                        cursorY += 3f
+                                        val miniBar = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = hColor }
+                                        canvas.drawRoundRect(
+                                            RectF(MARGIN_X + 8f, cursorY + 1f, MARGIN_X + 11.2f, cursorY + hLayout.height),
+                                            1.5f, 1.5f, miniBar
+                                        )
+                                        canvas.save()
+                                        canvas.translate(MARGIN_X + 16f, cursorY)
+                                        hLayout.draw(canvas)
+                                        canvas.restore()
+                                        cursorY += hLayout.height + 4f
+                                    }
+                                }
+                            }
+                            is AiMarkdownBlock.Callout -> {
+                                val (cr, cg, cb) = toneRgb(block.tone)
+                                val cColor = Color.rgb(cr, cg, cb)
+                                val combined = "${block.label.uppercase(Locale.ROOT)} : ${block.text}"
+                                val spanned = buildLabeledSpan(combined, block.label.length + 2, cColor)
+                                val cPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+                                    color = TEXT_PRIMARY
+                                    textSize = 9.0f
+                                }
+                                val cLayout = buildStyledTextLayout(spanned, cPaint, contentWidth - 32)
+                                val boxH = cLayout.height + 14f
+                                ensureSpace(boxH + 8f)
+                                val bg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(24, cr, cg, cb) }
+                                val border = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                                    color = Color.argb(95, cr, cg, cb)
+                                    style = Paint.Style.STROKE
+                                    strokeWidth = 0.8f
+                                }
+                                val leftBar = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = cColor }
+                                val rect = RectF(MARGIN_X + 6f, cursorY, PAGE_WIDTH - MARGIN_X - 6f, cursorY + boxH)
+                                canvas.drawRoundRect(rect, 5f, 5f, bg)
+                                canvas.drawRoundRect(rect, 5f, 5f, border)
+                                canvas.drawRoundRect(
+                                    RectF(MARGIN_X + 6f, cursorY, MARGIN_X + 10.2f, cursorY + boxH),
+                                    2.5f, 2.5f, leftBar
+                                )
                                 canvas.save()
-                                canvas.translate(MARGIN_X + 6f, cursorY)
-                                hLayout.draw(canvas)
+                                canvas.translate(MARGIN_X + 18f, cursorY + 7f)
+                                cLayout.draw(canvas)
                                 canvas.restore()
-                                cursorY += hLayout.height + 4f
-                                if (block.level <= 2) {
-                                    val ulPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                                        color = Color.argb(90, r, g, b)
-                                        strokeWidth = 0.8f
-                                    }
-                                    canvas.drawLine(MARGIN_X + 6f, cursorY - 2f, PAGE_WIDTH - MARGIN_X - 6f, cursorY - 2f, ulPaint)
-                                    cursorY += 3f
-                                }
+                                cursorY += boxH + 7f
                             }
                             is AiMarkdownBlock.Bullet -> {
-                                val bLayout = buildTextLayout(block.text, bulletTextPaint, contentWidth - 26)
+                                val (br, bgc, bb) = activeRgb
+                                val bulletColor = Color.rgb(br, bgc, bb)
+                                val colonIdx = block.text.indexOf(':')
+                                val hasLabel = colonIdx in 2..36 && !block.text.substring(0, colonIdx).contains('.')
+                                val bLayout = if (hasLabel) {
+                                    buildStyledTextLayout(
+                                        buildLabeledSpan(block.text, colonIdx + 1, bulletColor),
+                                        bulletTextPaint,
+                                        contentWidth - 30
+                                    )
+                                } else {
+                                    buildTextLayout(block.text, bulletTextPaint, contentWidth - 30)
+                                }
                                 ensureSpace(bLayout.height + 6f)
-                                val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = accentColor }
-                                canvas.drawCircle(MARGIN_X + 12f, cursorY + 5.5f, 2.3f, dotPaint)
+                                val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = bulletColor }
+                                canvas.drawCircle(MARGIN_X + 15f, cursorY + 5.6f, 2.4f, dotPaint)
                                 canvas.save()
-                                canvas.translate(MARGIN_X + 20f, cursorY)
+                                canvas.translate(MARGIN_X + 23f, cursorY)
                                 bLayout.draw(canvas)
                                 canvas.restore()
-                                cursorY += bLayout.height + 4.5f
+                                cursorY += bLayout.height + 4.8f
                             }
                             is AiMarkdownBlock.Paragraph -> {
-                                val pLayout = buildTextLayout(block.text, bodyPaint, contentWidth - 14)
-                                ensureSpace(pLayout.height + 6f)
+                                val (pr, pg, pb) = activeRgb
+                                val pToneColor = Color.rgb(pr, pg, pb)
+                                val colonIdx = block.text.indexOf(':')
+                                val hasLabel = colonIdx in 2..42 && !block.text.substring(0, colonIdx).contains('.')
+                                val pLayout = if (hasLabel) {
+                                    buildStyledTextLayout(
+                                        buildLabeledSpan(block.text, colonIdx + 1, pToneColor),
+                                        bodyPaint,
+                                        contentWidth - 26
+                                    )
+                                } else {
+                                    buildTextLayout(block.text, bodyPaint, contentWidth - 26)
+                                }
+                                val boxH = pLayout.height + 8f
+                                ensureSpace(boxH + 6f)
+                                // Subtle alternating tinted surface so adjacent paragraphs remain visually distinct
+                                if (paragraphIndex % 2 == 1) {
+                                    val altBg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(10, pr, pg, pb) }
+                                    canvas.drawRoundRect(
+                                        RectF(MARGIN_X + 6f, cursorY - 2f, PAGE_WIDTH - MARGIN_X - 6f, cursorY + pLayout.height + 4f),
+                                        4f, 4f, altBg
+                                    )
+                                }
+                                if (activeTone != AiBlockTone.NEUTRAL) {
+                                    val sidePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                                        color = Color.argb(120, pr, pg, pb)
+                                    }
+                                    canvas.drawRect(MARGIN_X + 8f, cursorY, MARGIN_X + 10.2f, cursorY + pLayout.height, sidePaint)
+                                }
                                 canvas.save()
-                                canvas.translate(MARGIN_X + 6f, cursorY)
+                                canvas.translate(MARGIN_X + 16f, cursorY)
                                 pLayout.draw(canvas)
                                 canvas.restore()
-                                cursorY += pLayout.height + 5f
+                                cursorY += pLayout.height + 7.5f
+                                paragraphIndex++
                             }
                             is AiMarkdownBlock.Table -> {
+                                val tablePalette = when (tableCountInAnalysis % 4) {
+                                    0 -> activeRgb
+                                    1 -> Triple(29, 78, 216)
+                                    2 -> Triple(15, 118, 110)
+                                    else -> Triple(79, 70, 229)
+                                }
+                                tableCountInAnalysis++
                                 val mdTable = AiPdfTable(
                                     headers = block.headers,
                                     rows = block.rows,
-                                    headerColorRgb = section.accentColorRgb
+                                    headerColorRgb = tablePalette
                                 )
                                 cursorY = drawStyledTable(
                                     table = mdTable,
                                     contentWidth = contentWidth,
                                     maxContentBottom = maxContentBottom,
-                                    startY = cursorY + 3f,
+                                    startY = cursorY + 4f,
                                     getCanvas = { canvas },
                                     onNextPage = { startNextPage(); cursorY }
                                 )
@@ -819,11 +1180,81 @@ object AiAnalysisPdfExporter {
         canvas.drawRoundRect(RectF(left, top, left + width, top + 4f), 3f, 3f, topBarPaint)
 
         val cx = left + width / 2f
-        canvas.drawText(kpi.value.take(14), cx, top + 24f, valuePaint)
-        canvas.drawText(kpi.label.take(22), cx, top + 36f, labelPaint)
-        if (kpi.subtitle.isNotBlank()) {
+        val pctMatch = Regex("^(\\d{1,3})\\s*%$").matchEntire(kpi.value.trim())
+        canvas.drawText(kpi.value.take(14), cx, top + 23f, valuePaint)
+        canvas.drawText(kpi.label.take(22), cx, top + 34f, labelPaint)
+        if (pctMatch != null) {
+            val pct = pctMatch.groupValues[1].toIntOrNull()?.coerceIn(0, 100) ?: 0
+            val barLeft = left + 12f
+            val barRight = left + width - 12f
+            val barTop = top + 39f
+            val barBottom = barTop + 3.8f
+            val trackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(38, r, g, b) }
+            val fillWidth = (barRight - barLeft) * (pct / 100f)
+            canvas.drawRoundRect(RectF(barLeft, barTop, barRight, barBottom), 2f, 2f, trackPaint)
+            if (fillWidth > 0f) {
+                canvas.drawRoundRect(RectF(barLeft, barTop, barLeft + fillWidth, barBottom), 2f, 2f, topBarPaint)
+            }
+            if (kpi.subtitle.isNotBlank()) {
+                canvas.drawText(kpi.subtitle.take(24), cx, top + 50f, subPaint)
+            }
+        } else if (kpi.subtitle.isNotBlank()) {
             canvas.drawText(kpi.subtitle.take(24), cx, top + 46f, subPaint)
         }
+    }
+
+    private fun drawColorLegendStrip(canvas: Canvas, top: Float, contentWidth: Int): Float {
+        val items = listOf(
+            "Points forts" to Color.rgb(21, 128, 61),
+            "Recommandations" to Color.rgb(29, 78, 216),
+            "Suivi / Attention" to Color.rgb(180, 108, 12),
+            "Priorités / Lacunes" to Color.rgb(185, 28, 28),
+            "Synthèse" to Color.rgb(79, 70, 229)
+        )
+        val stripH = 19f
+        val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(245, 248, 247) }
+        val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = BORDER_LIGHT
+            style = Paint.Style.STROKE
+            strokeWidth = 0.7f
+        }
+        val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = TEXT_SECONDARY
+            textSize = 7.4f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        }
+        val rect = RectF(MARGIN_X + 2f, top, MARGIN_X + contentWidth - 2f, top + stripH)
+        canvas.drawRoundRect(rect, 5f, 5f, bgPaint)
+        canvas.drawRoundRect(rect, 5f, 5f, borderPaint)
+
+        val colW = (contentWidth - 16f) / items.size.toFloat()
+        items.forEachIndexed { idx, (label, color) ->
+            val x = MARGIN_X + 12f + idx * colW
+            val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { this.color = color }
+            canvas.drawCircle(x, top + stripH / 2f, 3.2f, dotPaint)
+            canvas.drawText(label, x + 7f, top + stripH / 2f + 2.6f, textPaint)
+        }
+        return top + stripH
+    }
+
+    private fun buildLabeledSpan(fullText: String, labelEndIndex: Int, labelColor: Int): SpannableString {
+        val safeEnd = labelEndIndex.coerceIn(0, fullText.length)
+        return SpannableString(fullText).apply {
+            if (safeEnd > 0) {
+                setSpan(StyleSpan(Typeface.BOLD), 0, safeEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                setSpan(ForegroundColorSpan(labelColor), 0, safeEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
+        }
+    }
+
+    private fun buildStyledTextLayout(text: CharSequence, paint: TextPaint, width: Int): StaticLayout {
+        val safeWidth = width.coerceAtLeast(28)
+        return StaticLayout.Builder.obtain(text, 0, text.length, paint, safeWidth)
+            .setAlignment(Layout.Alignment.ALIGN_NORMAL)
+            .setLineSpacing(1.6f, 1.14f)
+            .setIncludePad(false)
+            .setTextDirection(TextDirectionHeuristics.FIRSTSTRONG_LTR)
+            .build()
     }
 
     private fun drawStyledTable(

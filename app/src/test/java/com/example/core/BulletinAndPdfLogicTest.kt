@@ -200,4 +200,53 @@ class BulletinAndPdfLogicTest {
         assertTrue(blocks[5] is AiMarkdownBlock.Paragraph)
         assertEquals("Paragraphe de conclusion.", (blocks[5] as AiMarkdownBlock.Paragraph).text)
     }
+
+    @Test
+    fun parseMarkdownBlocks_supportsPlainHeadingsTonesCalloutsAndSemicolonTables() {
+        val text = """
+            1. Synthèse générale de la classe
+            Points forts :
+            Bonne maîtrise globale des chapitres de métabolisme.
+            Difficultés prioritaires :
+            Confusion entre mitose et méiose chez plusieurs élèves.
+            Remarque importante : Il faut reprendre le vocabulaire scientifique dès la prochaine séance.
+            Classe ; Moyenne ; Statut
+            2BAC SVT 1 ; 14 sur 20 ; Satisfaisant
+            2BAC SVT 2 ; 9 sur 20 ; À renforcer
+            📊 Conclusion : Un suivi régulier permettra de progresser rapidement.
+        """.trimIndent()
+
+        val blocks = AiAnalysisPdfExporter.parseMarkdownBlocks(text)
+
+        val h1 = blocks[0] as AiMarkdownBlock.Heading
+        assertEquals(1, h1.level)
+        assertEquals(AiBlockTone.SUMMARY, h1.tone)
+
+        val hPos = blocks[1] as AiMarkdownBlock.Heading
+        assertEquals(2, hPos.level)
+        assertEquals("Points forts", hPos.text)
+        assertEquals(AiBlockTone.POSITIVE, hPos.tone)
+
+        assertTrue(blocks[2] is AiMarkdownBlock.Paragraph)
+
+        val hCrit = blocks[3] as AiMarkdownBlock.Heading
+        assertEquals(2, hCrit.level)
+        assertEquals(AiBlockTone.CRITICAL, hCrit.tone)
+
+        assertTrue(blocks[4] is AiMarkdownBlock.Paragraph)
+
+        val callout = blocks[5] as AiMarkdownBlock.Callout
+        assertEquals("Remarque importante", callout.label)
+        assertEquals(AiBlockTone.WARNING, callout.tone)
+
+        val table = blocks[6] as AiMarkdownBlock.Table
+        assertEquals(listOf("Classe", "Moyenne", "Statut"), table.headers)
+        assertEquals(2, table.rows.size)
+        assertEquals(listOf("2BAC SVT 1", "14 sur 20", "Satisfaisant"), table.rows[0])
+
+        val concl = blocks[7] as AiMarkdownBlock.Callout
+        assertEquals("Conclusion", concl.label)
+        assertEquals(AiBlockTone.SUMMARY, concl.tone)
+        assertFalse(concl.text.contains("📊"))
+    }
 }
