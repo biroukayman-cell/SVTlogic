@@ -753,6 +753,8 @@ fun MainDashboardScreen(
                                 teacherClasses = teacherClasses,
                                 teacherEnrollments = teacherEnrollments,
                                 teacherRoster = teacherRoster,
+                                teacherQuizzes = teacherQuizzes,
+                                teacherAttempts = teacherAttempts,
                                 appUpdates = appUpdates,
                                 isImportingRoster = isImportingRoster,
                                 onUpdateProfile = { name, phone, avatar, birthDate, email ->

@@ -50,12 +50,34 @@ data class AiPdfTable(
     val statusColumnIndex: Int? = null
 )
 
+data class AiPdfBarItem(
+    val label: String,
+    val value: Float,
+    val valueText: String,
+    val colorRgb: Triple<Int, Int, Int>,
+    val secondaryValue: Float? = null,
+    val secondaryValueText: String = "",
+    val secondaryColorRgb: Triple<Int, Int, Int>? = null
+)
+
+data class AiPdfBarChart(
+    val title: String,
+    val subtitle: String = "",
+    val maxValue: Float = 20f,
+    val primaryLegend: String = "",
+    val primaryColorRgb: Triple<Int, Int, Int> = Triple(18, 92, 62),
+    val secondaryLegend: String = "",
+    val secondaryColorRgb: Triple<Int, Int, Int> = Triple(29, 78, 216),
+    val items: List<AiPdfBarItem>
+)
+
 data class AiPdfSection(
     val title: String,
     val bodyLines: List<String> = emptyList(),
     val accentColorRgb: Triple<Int, Int, Int> = Triple(18, 92, 62),
     val subtitle: String = "",
     val kpis: List<AiPdfKpiItem> = emptyList(),
+    val barCharts: List<AiPdfBarChart> = emptyList(),
     val tables: List<AiPdfTable> = emptyList(),
     val parseMarkdownBlocks: Boolean = false
 )
@@ -767,6 +789,20 @@ object AiAnalysisPdfExporter {
                 }
             }
 
+            // Render vector horizontal bar charts
+            for (chart in section.barCharts) {
+                if (chart.items.isNotEmpty()) {
+                    cursorY = drawBarChartCard(
+                        chart = chart,
+                        contentWidth = contentWidth,
+                        maxContentBottom = maxContentBottom,
+                        startY = cursorY,
+                        getCanvas = { canvas },
+                        onNextPage = { startNextPage(); cursorY }
+                    )
+                }
+            }
+
             // Render structured tables
             for (table in section.tables) {
                 cursorY = drawStyledTable(
@@ -1257,6 +1293,192 @@ object AiAnalysisPdfExporter {
             .build()
     }
 
+    private fun drawBarChartCard(
+        chart: AiPdfBarChart,
+        contentWidth: Int,
+        maxContentBottom: Float,
+        startY: Float,
+        getCanvas: () -> Canvas,
+        onNextPage: () -> Float
+    ): Float {
+        if (chart.items.isEmpty()) return startY
+        var y = startY
+        val cardPaddingX = 12f
+        val cardPaddingTop = 10f
+        val cardPaddingBottom = 10f
+        val innerWidth = (contentWidth - cardPaddingX * 2).toInt().coerceAtLeast(100)
+
+        val titlePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = EMERALD_DARK
+            textSize = 9.6f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        }
+        val subtitlePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = TEXT_SECONDARY
+            textSize = 7.8f
+        }
+        val labelPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = TEXT_PRIMARY
+            textSize = 7.9f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        }
+        val valuePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = TEXT_PRIMARY
+            textSize = 7.6f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        }
+        val legendPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = TEXT_SECONDARY
+            textSize = 7.4f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        }
+        val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(250, 252, 251) }
+        val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = BORDER_LIGHT
+            style = Paint.Style.STROKE
+            strokeWidth = 0.8f
+        }
+        val trackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(230, 236, 233) }
+        val gridPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.rgb(220, 228, 224)
+            strokeWidth = 0.6f
+        }
+        val axisLabelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = TEXT_SECONDARY
+            textSize = 6.8f
+            textAlign = Paint.Align.CENTER
+        }
+
+        val hasSecondary = chart.items.any { it.secondaryValue != null }
+        val titleLayout = buildTextLayout(chart.title, titlePaint, innerWidth)
+        val subLayout = if (chart.subtitle.isNotBlank()) {
+            buildTextLayout(chart.subtitle, subtitlePaint, innerWidth)
+        } else null
+        val hasLegend = chart.primaryLegend.isNotBlank() || (hasSecondary && chart.secondaryLegend.isNotBlank())
+
+        val rowHeight = if (hasSecondary) 26f else 19f
+        val rowGap = 5f
+        val headerH = titleLayout.height + (subLayout?.let { it.height + 2f } ?: 0f) + (if (hasLegend) 16f else 4f) + 6f
+        val axisH = 14f
+        val totalCardH = cardPaddingTop + headerH + chart.items.size * rowHeight + (chart.items.size - 1).coerceAtLeast(0) * rowGap + axisH + cardPaddingBottom
+
+        // Move whole chart card to next page if it doesn't fit
+        if (y + totalCardH > maxContentBottom && y > MARGIN_TOP + 20f) {
+            y = onNextPage()
+        }
+
+        val cardTop = y
+        val cardLeft = MARGIN_X
+        val cardRight = MARGIN_X + contentWidth
+        val cardRect = RectF(cardLeft, cardTop, cardRight, cardTop + totalCardH)
+        val canvas = getCanvas()
+        canvas.drawRoundRect(cardRect, 7f, 7f, bgPaint)
+        canvas.drawRoundRect(cardRect, 7f, 7f, borderPaint)
+
+        var cy = cardTop + cardPaddingTop
+        canvas.save()
+        canvas.translate(cardLeft + cardPaddingX, cy)
+        titleLayout.draw(canvas)
+        cy += titleLayout.height
+        if (subLayout != null) {
+            canvas.translate(0f, titleLayout.height + 2f)
+            subLayout.draw(canvas)
+            cy += subLayout.height + 2f
+        }
+        canvas.restore()
+
+        if (hasLegend) {
+            cy += 6f
+            var lx = cardLeft + cardPaddingX
+            if (chart.primaryLegend.isNotBlank()) {
+                val (pr, pg, pb) = chart.primaryColorRgb
+                val dotP = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(pr, pg, pb) }
+                canvas.drawRoundRect(RectF(lx, cy, lx + 10f, cy + 6f), 2f, 2f, dotP)
+                canvas.drawText(chart.primaryLegend.take(36), lx + 14f, cy + 6f, legendPaint)
+                lx += 14f + legendPaint.measureText(chart.primaryLegend.take(36)) + 18f
+            }
+            if (hasSecondary && chart.secondaryLegend.isNotBlank()) {
+                val (sr, sg, sb) = chart.secondaryColorRgb
+                val dotS = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(sr, sg, sb) }
+                canvas.drawRoundRect(RectF(lx, cy, lx + 10f, cy + 6f), 2f, 2f, dotS)
+                canvas.drawText(chart.secondaryLegend.take(36), lx + 14f, cy + 6f, legendPaint)
+            }
+            cy += 10f
+        } else {
+            cy += 4f
+        }
+        cy += 6f
+
+        val labelColW = (innerWidth * 0.31f).coerceIn(105f, 165f)
+        val valueColW = 58f
+        val barAreaLeft = cardLeft + cardPaddingX + labelColW + 6f
+        val barAreaRight = cardRight - cardPaddingX - valueColW - 4f
+        val barAreaW = (barAreaRight - barAreaLeft).coerceAtLeast(60f)
+        val maxVal = chart.maxValue.coerceAtLeast(1f)
+
+        // Vertical grid lines (0%, 25%, 50%, 75%, 100%)
+        val barsStartY = cy
+        val barsEndY = barsStartY + chart.items.size * rowHeight + (chart.items.size - 1).coerceAtLeast(0) * rowGap
+        listOf(0f, 0.25f, 0.5f, 0.75f, 1f).forEach { frac ->
+            val gx = barAreaLeft + barAreaW * frac
+            canvas.drawLine(gx, barsStartY - 2f, gx, barsEndY, gridPaint)
+            val tickVal = maxVal * frac
+            val tickText = if (tickVal % 1f == 0f) tickVal.toInt().toString() else String.format(Locale.US, "%.1f", tickVal)
+            canvas.drawText(tickText, gx, barsEndY + 10f, axisLabelPaint)
+        }
+
+        chart.items.forEachIndexed { idx, item ->
+            val ry = barsStartY + idx * (rowHeight + rowGap)
+            val (pr, pg, pb) = item.colorRgb
+            val primaryPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(pr, pg, pb) }
+
+            val itemLabelLayout = buildTextLayout(item.label.take(36), labelPaint, labelColW.toInt())
+            val labelOffsetY = (rowHeight - itemLabelLayout.height) / 2f
+            canvas.save()
+            canvas.translate(cardLeft + cardPaddingX, ry + labelOffsetY.coerceAtLeast(0f))
+            itemLabelLayout.draw(canvas)
+            canvas.restore()
+
+            if (hasSecondary) {
+                val barH = 9f
+                val b1Top = ry + 3f
+                canvas.drawRoundRect(RectF(barAreaLeft, b1Top, barAreaRight, b1Top + barH), 3f, 3f, trackPaint)
+                val w1 = (barAreaW * (item.value.coerceIn(0f, maxVal) / maxVal))
+                if (w1 > 0.5f) {
+                    canvas.drawRoundRect(RectF(barAreaLeft, b1Top, barAreaLeft + w1, b1Top + barH), 3f, 3f, primaryPaint)
+                }
+                valuePaint.color = Color.rgb(pr, pg, pb)
+                canvas.drawText(item.valueText.take(14), barAreaRight + 6f, b1Top + barH - 1.2f, valuePaint)
+
+                val secVal = item.secondaryValue
+                if (secVal != null) {
+                    val (sr, sg, sb) = item.secondaryColorRgb ?: chart.secondaryColorRgb
+                    val secondaryPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(sr, sg, sb) }
+                    val b2Top = b1Top + barH + 3f
+                    canvas.drawRoundRect(RectF(barAreaLeft, b2Top, barAreaRight, b2Top + barH), 3f, 3f, trackPaint)
+                    val w2 = (barAreaW * (secVal.coerceIn(0f, maxVal) / maxVal))
+                    if (w2 > 0.5f) {
+                        canvas.drawRoundRect(RectF(barAreaLeft, b2Top, barAreaLeft + w2, b2Top + barH), 3f, 3f, secondaryPaint)
+                    }
+                    valuePaint.color = Color.rgb(sr, sg, sb)
+                    canvas.drawText(item.secondaryValueText.take(14), barAreaRight + 6f, b2Top + barH - 1.2f, valuePaint)
+                }
+            } else {
+                val barH = 11f
+                val bTop = ry + (rowHeight - barH) / 2f
+                canvas.drawRoundRect(RectF(barAreaLeft, bTop, barAreaRight, bTop + barH), 3.5f, 3.5f, trackPaint)
+                val w = (barAreaW * (item.value.coerceIn(0f, maxVal) / maxVal))
+                if (w > 0.5f) {
+                    canvas.drawRoundRect(RectF(barAreaLeft, bTop, barAreaLeft + w, bTop + barH), 3.5f, 3.5f, primaryPaint)
+                }
+                valuePaint.color = Color.rgb(pr, pg, pb)
+                canvas.drawText(item.valueText.take(14), barAreaRight + 6f, bTop + barH - 1.8f, valuePaint)
+            }
+        }
+
+        return cardTop + totalCardH + 10f
+    }
+
     private fun drawStyledTable(
         table: AiPdfTable,
         contentWidth: Int,
@@ -1413,12 +1635,17 @@ object AiAnalysisPdfExporter {
         val lower = statusText.lowercase(Locale.ROOT)
         return when {
             lower.contains("non fait") || lower.contains("absent") || lower.contains("not taken") ||
-                lower.contains("لم يُنجز") -> Color.rgb(185, 28, 28)
+                lower.contains("لم يُنجز") || lower.contains("soutien") || lower.contains("priorit") ||
+                lower.contains("catégorie 3") || lower.contains("cat. 3") || lower.contains("دعم") -> Color.rgb(185, 28, 28)
             lower.contains("échou") || lower.contains("echou") || lower.contains("fail") ||
-                lower.contains("insuff") || lower.contains("renforc") || lower.contains("راسب") -> Color.rgb(217, 70, 56)
+                lower.contains("insuff") || lower.contains("راسب") -> Color.rgb(217, 70, 56)
             lower.contains("réussi") || lower.contains("reussi") || lower.contains("pass") ||
-                lower.contains("acquis") || lower.contains("excellent") || lower.contains("ناجح") -> Color.rgb(21, 128, 61)
-            lower.contains("moyen") || lower.contains("amélior") || lower.contains("amelior") -> Color.rgb(180, 108, 12)
+                lower.contains("acquis") || lower.contains("excellent") || lower.contains("consolid") ||
+                lower.contains("approfond") || lower.contains("catégorie 1") || lower.contains("cat. 1") ||
+                lower.contains("ناجح") || lower.contains("تعميق") -> Color.rgb(21, 128, 61)
+            lower.contains("moyen") || lower.contains("amélior") || lower.contains("amelior") ||
+                lower.contains("renforc") || lower.contains("catégorie 2") || lower.contains("cat. 2") ||
+                lower.contains("تقوية") -> Color.rgb(180, 108, 12)
             else -> TEXT_PRIMARY
         }
     }

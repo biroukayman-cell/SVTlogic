@@ -41,6 +41,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Analytics
 import androidx.compose.material.icons.filled.Biotech
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Check
@@ -174,6 +175,7 @@ import com.example.data.badges.BadgeProgressItem
 import com.example.data.model.AppUpdateRelease
 import com.example.data.model.Enrollment
 import com.example.data.model.Establishment
+import com.example.data.model.Quiz
 import com.example.data.model.QuizAttempt
 import com.example.data.model.RosterStudent
 import com.example.data.model.SvtClass
@@ -187,6 +189,7 @@ import com.example.ui.theme.previewSwatchColors
 import com.example.core.SupabaseClientProvider
 import com.example.ui.screens.isInvalidCredentialsError
 import io.github.jan.supabase.auth.exception.AuthRestException
+import com.example.ui.components.QcmExamAnalysisDialog
 import kotlinx.coroutines.launch
 import java.util.Locale
 
@@ -257,13 +260,17 @@ fun ProfileAndBadgesTab(
     studentAvatars: Map<String, String> = emptyMap(),
     onEditStudentName: (studentId: String?, rosterId: String?, classId: String, massarNumber: String, newName: String) -> Unit = { _, _, _, _, _ -> },
     onExportStudentBulletin: (svtClass: SvtClass, studentName: String, studentIds: Set<String>, massarNumber: String, avatarUrl: String?) -> Unit = { _, _, _, _, _ -> },
-    onGuestBlocked: () -> Unit = {}
+    onGuestBlocked: () -> Unit = {},
+    teacherQuizzes: List<Quiz> = emptyList(),
+    teacherAttempts: List<QuizAttempt> = emptyList()
 ) {
     val context = LocalContext.current
     val isTeacherRole = profile.role == "teacher"
     var showEditDialog by remember { mutableStateOf(false) }
     var showChangePasswordDialog by remember { mutableStateOf(false) }
     var showNewClassDialog by remember { mutableStateOf(false) }
+    var showQcmExamDialog by remember { mutableStateOf(false) }
+    var qcmExamInitialClassId by remember { mutableStateOf<String?>(null) }
     var editingClass by remember { mutableStateOf<SvtClass?>(null) }
     var preselectedEstIdForNewClass by remember { mutableStateOf("") }
     var showEstDialog by remember { mutableStateOf(false) }
@@ -667,6 +674,65 @@ fun ProfileAndBadgesTab(
                             modifier = Modifier.testTag("teacher_profile_jump_institutions_btn")
                         ) {
                             Text(stringResource(id = R.string.teacher_pending_alert_action))
+                        }
+                    }
+                }
+            }
+
+            item {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.48f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable(enabled = teacherClasses.isNotEmpty()) {
+                            qcmExamInitialClassId = null
+                            showQcmExamDialog = true
+                        }
+                        .testTag("teacher_profile_qcm_exam_card")
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(14.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Analytics,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(26.dp)
+                            )
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = stringResource(id = R.string.qcm_exam_card_title),
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    text = stringResource(id = R.string.qcm_exam_card_subtitle),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                                )
+                            }
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Button(
+                            onClick = {
+                                qcmExamInitialClassId = null
+                                showQcmExamDialog = true
+                            },
+                            enabled = teacherClasses.isNotEmpty(),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("teacher_profile_open_qcm_exam_btn")
+                        ) {
+                            Text(stringResource(id = R.string.qcm_exam_open_action))
                         }
                     }
                 }
@@ -1121,6 +1187,20 @@ fun ProfileAndBadgesTab(
                             Spacer(Modifier.width(6.dp))
                             Text(stringResource(id = R.string.teacher_create_from_pdf))
                         }
+                        OutlinedButton(
+                            onClick = {
+                                qcmExamInitialClassId = null
+                                showQcmExamDialog = true
+                            },
+                            enabled = teacherClasses.isNotEmpty(),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("header_qcm_exam_analysis_button")
+                        ) {
+                            Icon(Icons.Filled.Analytics, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(stringResource(id = R.string.qcm_exam_header_btn))
+                        }
                     }
                 }
             }
@@ -1326,6 +1406,20 @@ fun ProfileAndBadgesTab(
                                 Icon(Icons.Filled.PictureAsPdf, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Spacer(Modifier.width(6.dp))
                                 Text(stringResource(id = R.string.teacher_export_pdf))
+                            }
+
+                            FilledTonalButton(
+                                onClick = {
+                                    qcmExamInitialClassId = svtClass.id
+                                    showQcmExamDialog = true
+                                },
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("qcm_exam_analysis_${svtClass.id}")
+                            ) {
+                                Icon(Icons.Filled.Analytics, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text(stringResource(id = R.string.qcm_exam_class_btn))
                             }
                         }
 
@@ -1974,6 +2068,19 @@ fun ProfileAndBadgesTab(
                 onAddManualStudent(svtClass, name, massar)
             },
             onDismiss = { manualStudentTargetClass = null }
+        )
+    }
+
+    if (showQcmExamDialog) {
+        QcmExamAnalysisDialog(
+            teacherName = profile.fullName,
+            classes = teacherClasses,
+            roster = teacherRoster,
+            enrollments = teacherEnrollments,
+            quizzes = teacherQuizzes,
+            attempts = teacherAttempts,
+            initialClassId = qcmExamInitialClassId,
+            onDismiss = { showQcmExamDialog = false }
         )
     }
 

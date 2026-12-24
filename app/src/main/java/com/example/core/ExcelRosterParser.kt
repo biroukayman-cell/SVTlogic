@@ -35,11 +35,82 @@ enum class ExcelParseErrorReason {
     READ_FAILED
 }
 
+data class ParsedExcelSheet(
+    val name: String,
+    val rows: List<List<String>>
+)
+
 object ExcelRosterParser {
 
     private const val MAX_FILE_BYTES = 20 * 1024 * 1024
     private const val MAX_XML_ENTRY_BYTES = 16 * 1024 * 1024
     private const val MAX_ZIP_ENTRIES = 400
+
+    fun readAllSheetsFromUri(context: Context, uri: Uri): Result<List<ParsedExcelSheet>> {
+        return try {
+            val stream = context.contentResolver.openInputStream(uri)
+                ?: return Result.failure(IllegalStateException("Unable to open file stream"))
+            stream.use { readAllSheetsFromStream(it) }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    fun readAllSheetsFromStream(inputStream: InputStream): Result<List<ParsedExcelSheet>> {
+        return try {
+            val bytes = readBoundedBytes(inputStream, MAX_FILE_BYTES)
+                ?: return Result.failure(IllegalStateException("File exceeds size limit"))
+            if (bytes.isEmpty()) {
+                return Result.success(emptyList())
+            }
+
+            // Legacy OLE2 binary .xls (D0 CF 11 E0 A1 B1 1A E1)
+            if (bytes.size >= 8 &&
+                bytes[0] == 0xD0.toByte() &&
+                bytes[1] == 0xCF.toByte() &&
+                bytes[2] == 0x11.toByte() &&
+                bytes[3] == 0xE0.toByte()
+            ) {
+                val workbookBytes = extractOle2WorkbookStream(bytes)
+                    ?: return Result.failure(IllegalStateException("Unsupported binary XLS"))
+                val outcome = parseBiffWorkbookSheets(workbookBytes)
+                if (outcome.isEncrypted) {
+                    return Result.failure(IllegalStateException("Encrypted XLS"))
+                }
+                return Result.success(
+                    outcome.sheets.mapIndexed { idx, rows ->
+                        ParsedExcelSheet(name = "Feuille ${idx + 1}", rows = rows)
+                    }
+                )
+            }
+
+            // PKZip magic bytes -> .xlsx
+            if (bytes.size >= 4 &&
+                bytes[0] == 0x50.toByte() &&
+                bytes[1] == 0x4B.toByte() &&
+                bytes[2] == 0x03.toByte() &&
+                bytes[3] == 0x04.toByte()
+            ) {
+                val sheets = parseXlsxSheetsNamed(bytes)
+                return Result.success(sheets)
+            }
+
+            val text = decodeTextBytes(bytes).removePrefix("\uFEFF")
+            val trimmedLower = text.trimStart().lowercase(Locale.US)
+            val rows = when {
+                trimmedLower.contains("<workbook") || trimmedLower.contains("<ss:workbook") ->
+                    parseSpreadsheetMl(text)
+                trimmedLower.contains("<table") ||
+                    trimmedLower.contains("<html") ||
+                    trimmedLower.contains("<tr") ->
+                    parseHtmlTable(text)
+                else -> parseDelimitedText(text)
+            }
+            Result.success(listOf(ParsedExcelSheet(name = "Feuille 1", rows = rows)))
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
 
     fun parseUri(context: Context, uri: Uri): ExcelParseResult {
         return try {
@@ -148,8 +219,12 @@ object ExcelRosterParser {
             .orEmpty()
     }
 
-    private fun parseXlsxSheets(bytes: ByteArray): List<List<List<String>>> {
+    private fun parseXlsxSheets(bytes: ByteArray): List<List<List<String>>> =
+        parseXlsxSheetsNamed(bytes).map { it.rows }
+
+    private fun parseXlsxSheetsNamed(bytes: ByteArray): List<ParsedExcelSheet> {
         var sharedStringsXml: ByteArray? = null
+        var workbookXml: ByteArray? = null
         val sheetEntries = linkedMapOf<String, ByteArray>()
 
         ZipInputStream(ByteArrayInputStream(bytes)).use { zis ->
@@ -167,6 +242,9 @@ object ExcelRosterParser {
                             sharedStringsXml = readBoundedBytes(zis, MAX_XML_ENTRY_BYTES)
                                 ?: throw IllegalStateException("XLSX sharedStrings exceeds size limit")
                         }
+                        name == "xl/workbook.xml" -> {
+                            workbookXml = readBoundedBytes(zis, MAX_XML_ENTRY_BYTES)
+                        }
                         name.startsWith("xl/worksheets/") && name.endsWith(".xml") -> {
                             sheetEntries[name] = readBoundedBytes(zis, MAX_XML_ENTRY_BYTES)
                                 ?: throw IllegalStateException("XLSX worksheet exceeds size limit")
@@ -180,6 +258,7 @@ object ExcelRosterParser {
 
         if (sheetEntries.isEmpty()) return emptyList()
 
+        val sheetNames = workbookXml?.let { parseWorkbookSheetNames(it) }.orEmpty()
         val sharedStrings = sharedStringsXml?.let { parseSharedStrings(it) } ?: emptyList()
         val orderedSheets = sheetEntries.entries.sortedWith(
             compareBy<Map.Entry<String, ByteArray>>(
@@ -187,9 +266,36 @@ object ExcelRosterParser {
                 { it.key }
             )
         )
-        return orderedSheets.map { (_, xmlBytes) ->
-            parseWorksheetXml(xmlBytes, sharedStrings)
+        return orderedSheets.mapIndexed { idx, (_, xmlBytes) ->
+            ParsedExcelSheet(
+                name = sheetNames.getOrNull(idx)?.takeIf { it.isNotBlank() } ?: "Feuille ${idx + 1}",
+                rows = parseWorksheetXml(xmlBytes, sharedStrings)
+            )
         }
+    }
+
+    private fun parseWorkbookSheetNames(xmlBytes: ByteArray): List<String> {
+        val names = mutableListOf<String>()
+        runCatching {
+            val parser = newSecureSaxParser()
+            parser.parse(
+                ByteArrayInputStream(xmlBytes),
+                object : DefaultHandler() {
+                    override fun startElement(
+                        uri: String?,
+                        localName: String?,
+                        qName: String?,
+                        attributes: Attributes?
+                    ) {
+                        if (localTag(qName ?: localName).equals("sheet", ignoreCase = true)) {
+                            val name = attributes?.getValue("name")?.trim().orEmpty()
+                            if (name.isNotEmpty()) names.add(name)
+                        }
+                    }
+                }
+            )
+        }
+        return names
     }
 
     private fun extractTrailingNumber(path: String): Int? {

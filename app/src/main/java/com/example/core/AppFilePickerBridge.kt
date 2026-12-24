@@ -53,6 +53,16 @@ sealed interface PendingExcelPickEvent {
     ) : PendingExcelPickEvent
 }
 
+sealed interface PendingGradesExcelPickEvent {
+    data class Reading(val id: String) : PendingGradesExcelPickEvent
+    data class Ready(
+        val id: String,
+        val fileName: String,
+        val sheets: List<ParsedExcelSheet>?,
+        val errorMessage: String? = null
+    ) : PendingGradesExcelPickEvent
+}
+
 object PendingFilePickStore {
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -64,6 +74,9 @@ object PendingFilePickStore {
 
     private val _excelPickEvent = MutableStateFlow<PendingExcelPickEvent?>(null)
     val excelPickEvent: StateFlow<PendingExcelPickEvent?> = _excelPickEvent.asStateFlow()
+
+    private val _gradesExcelPickEvent = MutableStateFlow<PendingGradesExcelPickEvent?>(null)
+    val gradesExcelPickEvent: StateFlow<PendingGradesExcelPickEvent?> = _gradesExcelPickEvent.asStateFlow()
 
     fun enqueuePdfClassUris(context: Context, uris: List<Uri>, preselectedEstId: String) {
         if (uris.isEmpty()) return
@@ -180,10 +193,65 @@ object PendingFilePickStore {
         }
     }
 
+    fun enqueueGradesExcelUri(context: Context, uri: Uri) {
+        val appCtx = context.applicationContext
+        val requestId = UUID.randomUUID().toString()
+        _gradesExcelPickEvent.value = PendingGradesExcelPickEvent.Reading(requestId)
+        ioScope.launch {
+            try {
+                appCtx.contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            } catch (_: Exception) {
+            }
+            val displayName = resolveDisplayName(appCtx, uri)
+            val res = ExcelRosterParser.readAllSheetsFromUri(appCtx, uri)
+            if (res.isSuccess) {
+                _gradesExcelPickEvent.value = PendingGradesExcelPickEvent.Ready(
+                    id = requestId,
+                    fileName = displayName,
+                    sheets = res.getOrNull().orEmpty(),
+                    errorMessage = null
+                )
+            } else {
+                _gradesExcelPickEvent.value = PendingGradesExcelPickEvent.Ready(
+                    id = requestId,
+                    fileName = displayName,
+                    sheets = null,
+                    errorMessage = res.exceptionOrNull()?.localizedMessage ?: "Lecture impossible"
+                )
+            }
+        }
+    }
+
+    private fun resolveDisplayName(context: Context, uri: Uri): String {
+        return runCatching {
+            context.contentResolver.query(
+                uri,
+                arrayOf(android.provider.OpenableColumns.DISPLAY_NAME),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                val idx = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                if (idx >= 0 && cursor.moveToFirst()) cursor.getString(idx) else null
+            }
+        }.getOrNull()?.takeIf { it.isNotBlank() } ?: (uri.lastPathSegment?.substringAfterLast('/') ?: "notes.xlsx")
+    }
+
+    fun consumeGradesExcelPickEvent(eventId: String) {
+        val current = _gradesExcelPickEvent.value
+        if (current is PendingGradesExcelPickEvent.Ready && current.id == eventId) {
+            _gradesExcelPickEvent.value = null
+        }
+    }
+
     fun clearAll() {
         _pdfClassPickEvent.value = null
         _resourcePickEvent.value = null
         _excelPickEvent.value = null
+        _gradesExcelPickEvent.value = null
     }
 }
 
@@ -192,7 +260,8 @@ class AppFilePickerController internal constructor(
     private val onLaunchPdfClass: (preselectedEstId: String) -> Unit,
     private val onLaunchResourceDoc: (typeHint: String) -> Unit,
     private val onLaunchResourceVisual: (typeHint: String, isVideo: Boolean) -> Unit,
-    private val onLaunchExcel: (targetClassId: String) -> Unit
+    private val onLaunchExcel: (targetClassId: String) -> Unit,
+    private val onLaunchGradesExcel: () -> Unit
 ) {
     fun launchPdfClassImport(preselectedEstablishmentId: String = "") {
         onLaunchPdfClass(preselectedEstablishmentId)
@@ -208,6 +277,10 @@ class AppFilePickerController internal constructor(
 
     fun launchExcelRosterPicker(targetClassId: String) {
         onLaunchExcel(targetClassId)
+    }
+
+    fun launchGradesExcelPicker() {
+        onLaunchGradesExcel()
     }
 }
 
@@ -267,6 +340,17 @@ fun rememberRootAppFilePickerController(appContext: Context): AppFilePickerContr
         }
     }
 
+    val gradesExcelPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            PendingFilePickStore.enqueueGradesExcelUri(
+                context = appContext,
+                uri = uri
+            )
+        }
+    }
+
     return remember {
         AppFilePickerController(
             onLaunchPdfClass = { estId ->
@@ -303,6 +387,11 @@ fun rememberRootAppFilePickerController(appContext: Context): AppFilePickerContr
                 pendingExcelClassId = classId
                 runCatching {
                     excelPickerLauncher.launch(arrayOf("*/*"))
+                }
+            },
+            onLaunchGradesExcel = {
+                runCatching {
+                    gradesExcelPickerLauncher.launch(arrayOf("*/*"))
                 }
             }
         )
