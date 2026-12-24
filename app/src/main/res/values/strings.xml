@@ -1073,4 +1073,11 @@
     <string name="qcm_exam_cat1_short">Cat. 1 (≥14)</string>
     <string name="qcm_exam_cat2_short">Cat. 2 (10–14)</string>
     <string name="qcm_exam_cat3_short">Cat. 3 (&lt;10)</string>
+    <string name="qcm_exam_diag_excel_count">Excel lu : %1$d élève(s)</string>
+    <string name="qcm_exam_diag_app_count">App (%1$s) : %2$d élève(s)</string>
+    <string name="qcm_exam_diag_empty_class">Cette classe ne contient aucun élève inscrit dans l\'application. Importez d\'abord la liste de la classe ou sélectionnez « Toutes les classes ».</string>
+    <string name="qcm_exam_diag_switch_all">Passer à « Toutes les classes » (%1$d correspondance(s))</string>
+    <string name="qcm_exam_diag_sample_excel">Ex. Excel : %1$s</string>
+    <string name="qcm_exam_diag_sample_app">Ex. App : %1$s</string>
+    <string name="qcm_exam_diag_no_columns_detail">Aucune note sur 20 reconnue. Feuilles lues : %1$s (%2$d lignes). Vérifiez que le fichier contient une colonne Massar/Nom et des notes saisies (0 à 20).</string>
 </resources>

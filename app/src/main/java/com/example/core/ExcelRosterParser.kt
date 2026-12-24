@@ -493,6 +493,17 @@ object ExcelRosterParser {
                             inRow = true
                             currentRow = mutableListOf()
                         }
+                        "cell" -> {
+                            if (inRow) {
+                                val ssIndex = attributes?.getValue("ss:Index")?.toIntOrNull()
+                                    ?: attributes?.getValue("Index")?.toIntOrNull()
+                                if (ssIndex != null && ssIndex >= 1) {
+                                    while (currentRow.size < ssIndex - 1) {
+                                        currentRow.add("")
+                                    }
+                                }
+                            }
+                        }
                         "data" -> {
                             if (inRow) {
                                 inData = true
@@ -532,15 +543,19 @@ object ExcelRosterParser {
     private fun parseHtmlTable(html: String): List<List<String>> {
         val rows = mutableListOf<List<String>>()
         val trRegex = Regex("(?is)<tr[^>]*>(.*?)</tr>")
-        val cellRegex = Regex("(?is)<t[dh][^>]*>(.*?)</t[dh]>")
+        val cellRegex = Regex("(?is)<t[dh]([^>]*)>(.*?)</t[dh]>")
+        val colspanRegex = Regex("(?i)colspan\\s*=\\s*[\"']?(\\d+)")
         val tagStripRegex = Regex("(?is)<[^>]+>")
         for (trMatch in trRegex.findAll(html)) {
-            val cells = cellRegex.findAll(trMatch.groupValues[1])
-                .map { m ->
-                    val stripped = tagStripRegex.replace(m.groupValues[1], " ")
-                    decodeHtmlEntities(stripped).replace(Regex("\\s+"), " ").trim()
-                }
-                .toList()
+            val cells = mutableListOf<String>()
+            for (m in cellRegex.findAll(trMatch.groupValues[1])) {
+                val attrs = m.groupValues[1]
+                val stripped = tagStripRegex.replace(m.groupValues[2], " ")
+                val value = decodeHtmlEntities(stripped).replace(Regex("\\s+"), " ").trim()
+                val colspan = colspanRegex.find(attrs)?.groupValues?.get(1)?.toIntOrNull()?.coerceIn(1, 20) ?: 1
+                cells.add(value)
+                repeat(colspan - 1) { cells.add("") }
+            }
             if (cells.any { it.isNotBlank() }) {
                 rows.add(cells)
             }

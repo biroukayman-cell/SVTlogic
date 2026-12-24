@@ -202,33 +202,57 @@ data class QcmExamAnalysisReport(
     val studentRows: List<StudentQcmExamRow>,
     val matchedQuizCount: Int,
     val totalQuizCountInScope: Int,
-    val remediationActions: List<String>
+    val remediationActions: List<String>,
+    val totalAppStudentsInScope: Int = 0,
+    val excelSampleStudents: List<String> = emptyList(),
+    val appSampleStudents: List<String> = emptyList(),
+    val matchesInOtherClassesCount: Int = 0
 )
 
 object QcmVsExamAnalysisLogic {
 
-    private val MASSAR_HEADER_TOKENS = listOf(
-        "massar", "code massar", "cne", "code eleve", "code élève",
-        "مسار", "رمز مسار", "رقم مسار", "الرمز"
+    private val MASSAR_HEADER_COMPACT = listOf(
+        "codemassar", "massar", "masar", "cne", "codeeleve", "codedeleve",
+        "codeetudiant", "matricule", "identifiant", "codenational",
+        "رمزمسار", "رقممصار", "رقممسار", "مسار", "مصار", "رقمتلميذ",
+        "رقمالتمليذ", "رقمالتلميذ", "رمزالتلميذ", "الرمز", "رمز",
+        "المعرف", "رقمتسجيل", "رقمالوطني", "الرقمالوطني"
     )
-    private val FULL_NAME_HEADER_TOKENS = listOf(
-        "nom et prenom", "nom prenom", "nom complet", "eleve", "élève", "etudiant", "étudiant",
-        "الاسم الكامل", "الاسم و النسب", "الاسم والنسب", "التلميذ", "التلميذة", "اسم التلميذ"
+    private val FULL_NAME_HEADER_COMPACT = listOf(
+        "nometprenom", "nomsetprenoms", "prenometnom", "prenomsetnoms",
+        "nomprenom", "prenomnom", "nomcomplet", "fullname", "nomdeleve",
+        "nomdetudiant", "nomapprenant", "eleve", "etudiant", "student", "name",
+        "الاسمالكامل", "اسمالكامل", "الاسموالنسب", "النسبوالاسم",
+        "الاسمواللقب", "اللقبوالاسم", "اسمالتلميذ", "اسمالطالب",
+        "اسمالمتعلم", "التلميذ", "التلميذة", "التلميذه", "المتعلم", "المتعلمة"
     )
-    private val LAST_NAME_HEADER_TOKENS = listOf("nom", "نسب", "النسب", "الاسم العائلي")
-    private val FIRST_NAME_HEADER_TOKENS = listOf("prenom", "prénom", "اسم", "الاسم", "الاسم الشخصي")
-    private val NON_GRADE_HEADER_TOKENS = listOf(
-        "massar", "cne", "code", "nom", "prenom", "prénom", "eleve", "élève",
-        "date", "naissance", "genre", "sexe", "telephone", "tél", "tel", "email",
-        "classe", "groupe", "observation", "remarque", "appreciation", "appréciation",
-        "rang", "classement", "n°", "num", "numero", "numéro", "ordre", "id",
-        "مسار", "الاسم", "النسب", "تاريخ", "الازدياد", "النوع", "الجنس", "الهاتف",
-        "القسم", "ملاحظ", "الترتيب", "الرقم", "ر.ت", "رت"
+    private val LAST_NAME_HEADER_COMPACT = listOf(
+        "nom", "lastname", "الاسمالعايلي", "النسب", "اللقب", "نسب"
+    )
+    private val FIRST_NAME_HEADER_COMPACT = listOf(
+        "prenom", "firstname", "الاسمالشخصي", "الاسم", "اسم"
+    )
+    private val NON_GRADE_HEADER_COMPACT = listOf(
+        "massar", "masar", "cne", "code", "nom", "prenom", "eleve", "etudiant",
+        "date", "naissance", "genre", "sexe", "telephone", "tel", "email",
+        "classe", "groupe", "observation", "remarque", "appreciation", "motif",
+        "rang", "classement", "num", "numero", "ordre", "nordre", "ndordre", "id",
+        "absence", "absent", "justif", "decision", "statut",
+        "مسار", "مصار", "الاسم", "النسب", "تاريخ", "الازدياد", "النوع", "الجنس",
+        "الهاتف", "القسم", "ملاحظ", "الترتيب", "الرقم", "رقمالتلميذ", "رمزالتلميذ",
+        "غياب", "تغيب", "رت", "الرمز", "المعرف", "التوقيع"
     )
     private val GRADE_HEADER_KEYWORDS = listOf(
         "cc", "controle", "contrôle", "devoir", "note", "exam", "moyenne", "moy",
         "ds", "eval", "éval", "interro", "composition", "s1", "s2", "semestre",
-        "الفرض", "فرض", "نقطة", "النقطة", "المراقبة", "المعدل", "معدل", "اختبار", "امتحان"
+        "activite", "activité", "integre", "intégré", "tp", "ecrit", "écrit",
+        "الفرض", "فرض", "نقطة", "النقطة", "النقطه", "المراقبة", "المراقبه",
+        "المعدل", "معدل", "اختبار", "امتحان", "الانشطة", "الأنشطة", "المندمجة",
+        "الاشغال", "الأشغال", "التطبيقية"
+    )
+    private val SUB_HEADER_HINT_COMPACT = listOf(
+        "النقطه", "نقطه", "النقطة", "نقطة", "ملاحظ", "غياب", "تغيب", "الغياب",
+        "note", "score", "obs", "remarque", "abs", "absence", "sur20", "20"
     )
     private val ABSENCE_TOKENS = setOf(
         "", "-", "—", "–", "abs", "ab", "absent", "absente", "g", "nc", "n/c", "n.c",
@@ -258,8 +282,15 @@ object QcmVsExamAnalysisLogic {
             if (rows.size < 2) continue
 
             val headerInfo = detectHeaderRow(rows) ?: continue
-            val headerRow = rows[headerInfo.rowIndex]
-            val dataRows = rows.drop(headerInfo.rowIndex + 1)
+            val primaryHeaderRow = rows[headerInfo.rowIndex]
+            val nextRow = rows.getOrNull(headerInfo.rowIndex + 1)
+            val hasSubHeaderRow = nextRow != null && isSubHeaderRow(nextRow)
+            val headerRow = if (hasSubHeaderRow && nextRow != null) {
+                mergeHeaderRows(primaryHeaderRow, nextRow)
+            } else {
+                primaryHeaderRow
+            }
+            val dataRows = rows.drop(headerInfo.rowIndex + if (hasSubHeaderRow) 2 else 1)
 
             val candidateGradeCols = detectGradeColumns(headerRow, headerInfo, dataRows)
             if (candidateGradeCols.isEmpty()) continue
@@ -280,14 +311,27 @@ object QcmVsExamAnalysisLogic {
                 }
             }
 
+            val gradeColIndices = colIdxToId.keys
             for (row in dataRows) {
-                val massarRaw = headerInfo.massarCol?.let { row.getOrNull(it).orEmpty().trim() }.orEmpty()
-                val fullNameRaw = resolveStudentName(row, headerInfo)
+                // Massar code: read detected column first, then scan row for Massar pattern fallback
+                val headerMassarRaw = headerInfo.massarCol?.let { row.getOrNull(it).orEmpty().trim() }.orEmpty()
+                val massarRaw = if (headerMassarRaw.isNotBlank() && looksLikeMassarCode(headerMassarRaw)) {
+                    headerMassarRaw
+                } else {
+                    row.firstOrNull { looksLikeMassarCode(it) }?.trim() ?: headerMassarRaw
+                }
+
+                val explicitNameRaw = resolveStudentName(row, headerInfo)
+                val fullNameRaw = if (explicitNameRaw.isNotBlank()) {
+                    explicitNameRaw
+                } else {
+                    inferStudentNameFromRow(row, gradeColIndices, massarRaw)
+                }
                 if (massarRaw.isBlank() && fullNameRaw.isBlank()) continue
 
-                // Skip summary/footer rows such as "Moyenne de la classe"
+                // Skip summary/footer/repeated header rows such as "Moyenne de la classe"
                 val loweredName = normalizeText(fullNameRaw)
-                if (isSummaryFooterRow(loweredName)) continue
+                if (isSummaryFooterRow(loweredName) || isRepeatedHeaderCell(loweredName)) continue
 
                 val scores = linkedMapOf<String, Double>()
                 for ((colIdx, colId) in colIdxToId) {
@@ -302,8 +346,8 @@ object QcmVsExamAnalysisLogic {
                 parsedStudents.add(
                     ParsedExamStudentRow(
                         sheetName = sheetLabel,
-                        massarCode = massarRaw,
-                        fullName = fullNameRaw.ifBlank { massarRaw },
+                        massarCode = cleanInvisibleChars(massarRaw).trim(),
+                        fullName = cleanInvisibleChars(fullNameRaw).ifBlank { cleanInvisibleChars(massarRaw) }.trim(),
                         normalizedMassar = normalizeMassar(massarRaw),
                         normalizedName = normalizeText(fullNameRaw),
                         scoresByColumnId = scores
@@ -638,6 +682,21 @@ object QcmVsExamAnalysisLogic {
             is QcmExamScope.SingleClass -> scope.svtClass.name
         }
 
+        val matchesInOtherClassesCount = if (totalMatched == 0 && scope is QcmExamScope.SingleClass && classes.size > 1) {
+            val otherDirectory = buildStudentDirectory(classes, roster, enrollments.filter { it.status == "approved" })
+            workbook.studentRows.count { excelRow ->
+                excelRow.scoresByColumnId.keys.any { it in activeColIds } &&
+                    findBestDirectoryMatch(excelRow, otherDirectory) != null
+            }
+        } else 0
+
+        val excelSampleStudents = workbook.studentRows.take(3).map { r ->
+            listOf(r.massarCode, r.fullName).filter { it.isNotBlank() }.distinct().joinToString(" • ")
+        }
+        val appSampleStudents = directory.take(3).map { d ->
+            listOf(d.massarCode, d.officialName).filter { it.isNotBlank() }.distinct().joinToString(" • ")
+        }
+
         return QcmExamAnalysisReport(
             scope = scope,
             scopeLabel = scopeLabel,
@@ -669,7 +728,11 @@ object QcmVsExamAnalysisLogic {
             studentRows = studentRows,
             matchedQuizCount = matchedQuizCount,
             totalQuizCountInScope = scopedQuizzesAll.size,
-            remediationActions = remediationActions
+            remediationActions = remediationActions,
+            totalAppStudentsInScope = directory.size,
+            excelSampleStudents = excelSampleStudents,
+            appSampleStudents = appSampleStudents,
+            matchesInOtherClassesCount = matchesInOtherClassesCount
         )
     }
 
@@ -973,11 +1036,16 @@ object QcmVsExamAnalysisLogic {
     )
 
     private fun detectHeaderRow(rows: List<List<String>>): HeaderInfo? {
-        val maxScan = minOf(rows.size, 25)
+        // Real Massar spreadsheets often place 10..30+ metadata rows above the table header
+        val maxScan = minOf(rows.size, 60)
         var best: HeaderInfo? = null
         var bestScore = 0
         for (i in 0 until maxScan) {
             val row = rows[i]
+            val nonBlankCount = row.count { it.isNotBlank() }
+            if (nonBlankCount < 2) continue
+            if (looksLikeAdministrativeMetadataRow(row)) continue
+
             var massarCol: Int? = null
             var fullNameCol: Int? = null
             var firstNameCol: Int? = null
@@ -985,34 +1053,105 @@ object QcmVsExamAnalysisLogic {
             var gradeHints = 0
 
             row.forEachIndexed { colIdx, raw ->
-                val norm = normalizeText(raw)
-                if (norm.isBlank()) return@forEachIndexed
-                if (massarCol == null && MASSAR_HEADER_TOKENS.any { norm.contains(normalizeText(it)) }) {
-                    massarCol = colIdx
-                } else if (fullNameCol == null && FULL_NAME_HEADER_TOKENS.any { norm.contains(normalizeText(it)) }) {
-                    fullNameCol = colIdx
-                } else if (lastNameCol == null && LAST_NAME_HEADER_TOKENS.any { norm == normalizeText(it) || norm.startsWith(normalizeText(it)) }) {
-                    lastNameCol = colIdx
-                } else if (firstNameCol == null && FIRST_NAME_HEADER_TOKENS.any { norm == normalizeText(it) || norm.startsWith(normalizeText(it)) }) {
-                    firstNameCol = colIdx
-                } else if (GRADE_HEADER_KEYWORDS.any { norm.contains(normalizeText(it)) }) {
-                    gradeHints++
+                val compact = compactHeader(raw)
+                if (compact.isBlank()) return@forEachIndexed
+                if (isOrderOrRowNumberHeader(compact)) return@forEachIndexed
+
+                val isMassar = MASSAR_HEADER_COMPACT.any { compact == it || (it.length >= 4 && compact.contains(it)) }
+                val isDateOrMeta = compact.contains("date") || compact.contains("naissance") ||
+                    compact.contains("تاريخ") || compact.contains("الازدياد") ||
+                    compact.contains("sexe") || compact.contains("genre") || compact.contains("الجنس")
+                val isFullName = !isMassar && !isDateOrMeta && FULL_NAME_HEADER_COMPACT.any {
+                    compact == it || (it.length >= 5 && compact.contains(it))
+                }
+                val isLastName = !isMassar && !isDateOrMeta && !isFullName && LAST_NAME_HEADER_COMPACT.any {
+                    compact == it || compact.contains("الاسمالعايلي")
+                }
+                val isFirstName = !isMassar && !isDateOrMeta && !isFullName && !isLastName && FIRST_NAME_HEADER_COMPACT.any {
+                    compact == it || compact.contains("الاسمالشخصي")
+                }
+                val isGrade = !isMassar && !isDateOrMeta && GRADE_HEADER_KEYWORDS.any {
+                    compact.contains(compactHeader(it))
+                }
+
+                when {
+                    massarCol == null && isMassar -> massarCol = colIdx
+                    fullNameCol == null && isFullName -> fullNameCol = colIdx
+                    lastNameCol == null && isLastName -> lastNameCol = colIdx
+                    firstNameCol == null && isFirstName -> firstNameCol = colIdx
+                    isGrade -> gradeHints++
                 }
             }
 
             var score = 0
-            if (massarCol != null) score += 4
-            if (fullNameCol != null) score += 4
-            if (firstNameCol != null && lastNameCol != null) score += 4
-            if (firstNameCol != null || lastNameCol != null) score += 2
+            if (massarCol != null) score += 5
+            if (fullNameCol != null) score += 5
+            if (firstNameCol != null && lastNameCol != null) score += 5
+            else if (firstNameCol != null || lastNameCol != null) score += 3
             score += gradeHints * 2
+            if (nonBlankCount >= 4) score += 2
 
-            if (score > bestScore) {
+            // Prefer rows immediately followed by real student rows with Massar codes
+            val nextRows = rows.drop(i + 1).take(4)
+            if (nextRows.any { r -> r.any { looksLikeMassarCode(it) } }) {
+                score += 4
+            }
+
+            if (score > bestScore && (massarCol != null || fullNameCol != null || lastNameCol != null || firstNameCol != null)) {
                 bestScore = score
                 best = HeaderInfo(i, massarCol, fullNameCol, firstNameCol, lastNameCol)
             }
         }
-        return if (bestScore >= 4) best else null
+        return if (bestScore >= 5) best else null
+    }
+
+    private fun isOrderOrRowNumberHeader(compact: String): Boolean = compact in setOf(
+        "n", "no", "num", "numero", "ordre", "nordre", "ndordre", "numordre", "noordre",
+        "الرقم", "رقم", "رت", "ر.ت", "الترتيب"
+    )
+
+    private fun looksLikeAdministrativeMetadataRow(row: List<String>): Boolean {
+        val nonBlank = row.map { cleanInvisibleChars(it).trim() }.filter { it.isNotBlank() }
+        if (nonBlank.isEmpty()) return true
+        val joined = compactHeader(nonBlank.joinToString(" "))
+        val hasBannerWord = joined.contains("المملكةالمغربية") ||
+            joined.contains("وزارةالتربية") ||
+            joined.contains("الاكاديميةالجهوية") ||
+            joined.contains("المديريةالاقليمية") ||
+            joined.contains("royaumedumaroc") ||
+            joined.contains("ministere") ||
+            joined.contains("directionprovinciale")
+        if (hasBannerWord) return true
+        // Single wide key:value metadata row (e.g. "الأستاذ : أيمن بيروك" or "رمز المؤسسة : 12345")
+        if (nonBlank.size <= 3 && nonBlank.any { it.contains(':') && it.length > 10 }) return true
+        return false
+    }
+
+    private fun isSubHeaderRow(row: List<String>): Boolean {
+        if (row.any { looksLikeMassarCode(it) }) return false
+        if (row.count { parseGradeOutOf20(it) != null } >= 2) return false
+        val hintCount = row.count { cell ->
+            val c = compactHeader(cell)
+            c.isNotBlank() && SUB_HEADER_HINT_COMPACT.any { c.contains(compactHeader(it)) }
+        }
+        return hintCount >= 1
+    }
+
+    private fun mergeHeaderRows(primary: List<String>, sub: List<String>): List<String> {
+        val maxLen = maxOf(primary.size, sub.size)
+        var lastNonBlankPrimary = ""
+        return List(maxLen) { idx ->
+            val p = cleanInvisibleChars(primary.getOrNull(idx).orEmpty()).trim()
+            if (p.isNotBlank()) lastNonBlankPrimary = p
+            val s = cleanInvisibleChars(sub.getOrNull(idx).orEmpty()).trim()
+            when {
+                p.isNotBlank() && s.isNotBlank() && compactHeader(p) != compactHeader(s) -> "$p — $s"
+                p.isNotBlank() -> p
+                s.isNotBlank() && lastNonBlankPrimary.isNotBlank() &&
+                    SUB_HEADER_HINT_COMPACT.any { compactHeader(s).contains(compactHeader(it)) } -> "$lastNonBlankPrimary — $s"
+                else -> s
+            }
+        }
     }
 
     private fun detectGradeColumns(
@@ -1031,22 +1170,29 @@ object QcmVsExamAnalysisLogic {
         val maxCol = maxOf(headerRow.size, dataRows.maxOfOrNull { it.size } ?: 0)
         for (colIdx in 0 until maxCol) {
             if (colIdx in reservedCols) continue
-            val rawLabel = headerRow.getOrNull(colIdx).orEmpty().trim()
-            val normLabel = normalizeText(rawLabel)
+            val rawLabel = cleanInvisibleChars(headerRow.getOrNull(colIdx).orEmpty()).trim()
+            val compactLabel = compactHeader(rawLabel)
 
-            // Skip obvious non-grade metadata columns
-            val isExplicitGrade = GRADE_HEADER_KEYWORDS.any { normLabel.contains(normalizeText(it)) }
-            val isExcluded = !isExplicitGrade && NON_GRADE_HEADER_TOKENS.any { tok ->
-                val nTok = normalizeText(tok)
-                normLabel == nTok || (nTok.length >= 4 && normLabel.contains(nTok))
-            }
+            // Skip obvious non-grade metadata columns (like observation, absence, row number, date of birth)
+            val isExplicitGrade = GRADE_HEADER_KEYWORDS.any { compactLabel.contains(compactHeader(it)) }
+            val isObservationOrAbsence = compactLabel.contains("ملاحظ") || compactLabel.contains("غياب") ||
+                compactLabel.contains("تغيب") || compactLabel.contains("observation") ||
+                compactLabel.contains("remarque") || compactLabel.contains("absence")
+            if (isObservationOrAbsence) continue
+
+            val isExcluded = !isExplicitGrade && (
+                isOrderOrRowNumberHeader(compactLabel) ||
+                    NON_GRADE_HEADER_COMPACT.any { tok ->
+                        compactLabel == tok || (tok.length >= 4 && compactLabel.contains(tok))
+                    }
+                )
             if (isExcluded) continue
 
             // Check numeric density in 0..20 range
             var nonEmpty = 0
             var validGrades = 0
             for (row in dataRows) {
-                val cell = row.getOrNull(colIdx)?.trim().orEmpty()
+                val cell = cleanInvisibleChars(row.getOrNull(colIdx).orEmpty()).trim()
                 if (cell.isEmpty() || cell.lowercase(Locale.ROOT) in ABSENCE_TOKENS) continue
                 nonEmpty++
                 if (parseGradeOutOf20(cell) != null) validGrades++
@@ -1089,11 +1235,45 @@ object QcmVsExamAnalysisLogic {
 
     private fun resolveStudentName(row: List<String>, info: HeaderInfo): String {
         if (info.fullNameCol != null) {
-            return row.getOrNull(info.fullNameCol).orEmpty().trim()
+            return cleanInvisibleChars(row.getOrNull(info.fullNameCol).orEmpty()).trim()
         }
-        val last = info.lastNameCol?.let { row.getOrNull(it).orEmpty().trim() }.orEmpty()
-        val first = info.firstNameCol?.let { row.getOrNull(it).orEmpty().trim() }.orEmpty()
+        val last = info.lastNameCol?.let { cleanInvisibleChars(row.getOrNull(it).orEmpty()).trim() }.orEmpty()
+        val first = info.firstNameCol?.let { cleanInvisibleChars(row.getOrNull(it).orEmpty()).trim() }.orEmpty()
         return listOf(last, first).filter { it.isNotBlank() }.joinToString(" ")
+    }
+
+    private fun inferStudentNameFromRow(
+        row: List<String>,
+        gradeColIndices: Set<Int>,
+        massarRaw: String
+    ): String {
+        val normMassar = normalizeMassar(massarRaw)
+        return row.mapIndexedNotNull { idx, raw ->
+            if (idx in gradeColIndices) return@mapIndexedNotNull null
+            val clean = cleanInvisibleChars(raw).trim()
+            if (clean.length < 3 || !clean.any { it.isLetter() }) return@mapIndexedNotNull null
+            if (normMassar.isNotBlank() && normalizeMassar(clean) == normMassar) return@mapIndexedNotNull null
+            if (looksLikeMassarCode(clean)) return@mapIndexedNotNull null
+            if (clean.matches(Regex("^\\d{1,4}[/-]\\d{1,2}[/-]\\d{1,4}$"))) return@mapIndexedNotNull null
+            if (clean.lowercase(Locale.ROOT) in ABSENCE_TOKENS) return@mapIndexedNotNull null
+            clean
+        }.maxByOrNull { it.length }.orEmpty()
+    }
+
+    private fun looksLikeMassarCode(raw: String): Boolean {
+        val clean = convertArabicIndicDigits(cleanInvisibleChars(raw))
+            .trim()
+            .replace(Regex("\\s+"), "")
+        return clean.matches(Regex("^[A-Za-z]\\d{7,12}$")) ||
+            (clean.matches(Regex("^[A-Za-z0-9]{8,14}$")) && clean.any { it.isLetter() } && clean.count { it.isDigit() } >= 6)
+    }
+
+    private fun isRepeatedHeaderCell(normalizedName: String): Boolean {
+        val c = compactHeader(normalizedName)
+        return c in setOf(
+            "nomcomplet", "nometprenom", "nomprenom", "prenometnom", "eleve", "etudiant",
+            "الاسمالكامل", "الاسموالنسب", "النسبوالاسم", "التلميذ", "المتعلم"
+        )
     }
 
     private fun isSummaryFooterRow(normalizedName: String): Boolean {
@@ -1196,11 +1376,30 @@ object QcmVsExamAnalysisLogic {
                 it.normalizedMassar.isNotBlank() && it.normalizedMassar == row.normalizedMassar
             }
             if (massarMatch != null) return massarMatch
+
+            // Priority 1b: Unique numeric-only Massar suffix match (handles missing/changed leading letter, min 8 digits)
+            val rowDigits = row.normalizedMassar.filter { it.isDigit() }
+            if (rowDigits.length >= 8) {
+                val digitMatches = directory.filter {
+                    val entryDigits = it.normalizedMassar.filter { ch -> ch.isDigit() }
+                    entryDigits.length >= 8 && entryDigits == rowDigits
+                }
+                if (digitMatches.size == 1) return digitMatches.first()
+            }
         }
         // Priority 2: Exact normalized full name
         if (row.normalizedName.isNotBlank()) {
             val exactName = directory.firstOrNull { it.normalizedName == row.normalizedName }
             if (exactName != null) return exactName
+
+            // Priority 2b: Space-free compact name (handles "عبدالله" vs "عبد الله", "ELIDRISSI" vs "EL IDRISSI")
+            val rowCompact = row.normalizedName.replace(" ", "")
+            if (rowCompact.length >= 5) {
+                val compactMatch = directory.firstOrNull {
+                    it.normalizedName.replace(" ", "") == rowCompact
+                }
+                if (compactMatch != null) return compactMatch
+            }
 
             // Priority 3: Same name tokens (handles "NOM Prénom" vs "Prénom NOM")
             val rowTokens = row.normalizedName.split(' ').filter { it.length >= 2 }.toSet()
@@ -1224,20 +1423,32 @@ object QcmVsExamAnalysisLogic {
         return null
     }
 
+    private fun cleanInvisibleChars(raw: String): String =
+        raw.replace(Regex("[\u200B-\u200F\u202A-\u202E\u2060-\u2069\uFEFF\u0640]"), "")
+            .replace('\u00A0', ' ')
+
+    private fun compactHeader(raw: String): String =
+        normalizeText(raw).replace(Regex("[\\s_°'’\".,:/&()+\\-]+"), "")
+
     private fun normalizeHeaderKey(label: String): String =
         normalizeText(label).replace(Regex("[^a-z0-9\u0600-\u06FF]+"), "_").trim('_')
 
     internal fun normalizeMassar(raw: String): String =
-        raw.trim().uppercase(Locale.ROOT).replace(Regex("[^A-Z0-9]"), "")
+        convertArabicIndicDigits(cleanInvisibleChars(raw))
+            .trim()
+            .uppercase(Locale.ROOT)
+            .replace(Regex("[^A-Z0-9]"), "")
 
     internal fun normalizeText(raw: String): String {
-        val noDiacritics = Normalizer.normalize(raw, Normalizer.Form.NFD)
+        val cleaned = cleanInvisibleChars(raw)
+        val noDiacritics = Normalizer.normalize(cleaned, Normalizer.Form.NFD)
             .replace(Regex("\\p{InCombiningDiacriticalMarks}+"), "")
         return noDiacritics
             .lowercase(Locale.ROOT)
             .replace('أ', 'ا')
             .replace('إ', 'ا')
             .replace('آ', 'ا')
+            .replace('ٱ', 'ا')
             .replace('ة', 'ه')
             .replace('ى', 'ي')
             .replace(Regex("[\u064B-\u065F\u0670]"), "") // Arabic harakat

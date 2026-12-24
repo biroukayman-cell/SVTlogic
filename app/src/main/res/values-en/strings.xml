@@ -1073,4 +1073,11 @@
     <string name="qcm_exam_cat1_short">Cat. 1 (≥14)</string>
     <string name="qcm_exam_cat2_short">Cat. 2 (10–14)</string>
     <string name="qcm_exam_cat3_short">Cat. 3 (&lt;10)</string>
+    <string name="qcm_exam_diag_excel_count">Excel read: %1$d student(s)</string>
+    <string name="qcm_exam_diag_app_count">App (%1$s): %2$d student(s)</string>
+    <string name="qcm_exam_diag_empty_class">This class has no students enrolled in the app yet. Import the class roster first or select "All classes".</string>
+    <string name="qcm_exam_diag_switch_all">Switch to "All classes" (%1$d match(es))</string>
+    <string name="qcm_exam_diag_sample_excel">Excel sample: %1$s</string>
+    <string name="qcm_exam_diag_sample_app">App sample: %1$s</string>
+    <string name="qcm_exam_diag_no_columns_detail">No grades out of 20 recognized. Sheets read: %1$s (%2$d rows). Make sure the file has a Massar/Name column and filled grades (0 to 20).</string>
 </resources>

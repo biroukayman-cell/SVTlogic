@@ -202,4 +202,82 @@ class QcmVsExamAnalysisLogicTest {
         assertNull(report.pearsonR)
         assertEquals(StudentExamCategory.PRIORITY_SUPPORT, report.studentRows.first().category)
     }
+
+    @Test
+    fun extractAndAnalyze_handlesRealMassarExportWithDeepMetadataTwoRowHeadersAndInvisibleChars() {
+        val metadataRows = (1..28).map { i ->
+            when (i) {
+                2 -> listOf("المملكة المغربية - وزارة التربية الوطنية")
+                5 -> listOf("الأستاذ : أيمن بيروك", "", "المادة : علوم الحياة والأرض")
+                8 -> listOf("القسم : 2BAC SVT 1", "", "الدورة : الأولى")
+                else -> listOf("معلومة إدارية $i")
+            }
+        }
+        val massarRows = metadataRows + listOf(
+            // Real 2-row merged Massar header
+            listOf("ر.ت", "رقم التلميذ", "الإسم  و النسب", "تاريخ الازدياد", "الفرض الأول", "", "الفرض الثاني", ""),
+            listOf("", "", "", "", "النقطة", "ملاحظات", "النقطة", "ملاحظات"),
+            // Students with BiDi RTL mark (\u200F) and Arabic-Indic digits
+            listOf("1", "\u200FM1001", "الإدريسي أمينة", "12/05/2008", "16,5", "حسن", "17,5", "ممتاز"),
+            listOf("2", "M1002\u200E", "بنعلي يوسف", "03/11/2008", "12,0", "متوسط", "١٣,٠", "حسن")
+        )
+        val workbook = QcmVsExamAnalysisLogic.extractGradeColumnsFromSheets(
+            "ExportNotesMassar.xlsx",
+            listOf(ParsedExcelSheet(name = "Notes", rows = massarRows))
+        )
+
+        assertEquals(2, workbook.examColumns.size) // excludes ملاحظات and تاريخ الازدياد and ر.ت
+        assertEquals(2, workbook.studentRows.size)
+        assertTrue(workbook.studentRows.any { it.normalizedMassar == "M1001" })
+
+        val report = QcmVsExamAnalysisLogic.analyze(
+            scope = QcmExamScope.SingleClass(classA),
+            workbook = workbook,
+            selectedColumnIds = emptySet(),
+            chaptersInput = "",
+            filterQuizzesByChapters = false,
+            classes = listOf(classA, classB),
+            roster = roster,
+            enrollments = enrollments,
+            quizzes = quizzes,
+            attempts = attempts
+        )
+        assertEquals(2, report.totalMatchedStudents)
+        assertEquals(17.0, report.studentRows.first { it.massarCode == "M1001" }.examAverageOutOf20, 0.01)
+    }
+
+    @Test
+    fun analyze_reportsOtherClassMatchesAndMassarRowScanFallbackWhenHeaderMissing() {
+        val sheetsExact = listOf(
+            ParsedExcelSheet(
+                name = "Export",
+                rows = listOf(
+                    listOf("Col1", "الاسم الكامل", "الفرض الأول"),
+                    listOf("\u200FM20010000", "كريم التازي", "15,5")
+                )
+            )
+        )
+        val rosterWithFullMassar = listOf(
+            RosterStudent(id = "r4", classId = "c2", className = "2BAC SVT 2", fullName = "Karim Tazi", massarNumber = "M20010000", studentUid = "u4")
+        )
+        val workbook = QcmVsExamAnalysisLogic.extractGradeColumnsFromSheets("massar.xlsx", sheetsExact)
+        assertEquals(1, workbook.studentRows.size)
+        assertEquals("M20010000", workbook.studentRows.first().normalizedMassar)
+
+        val reportWrongClass = QcmVsExamAnalysisLogic.analyze(
+            scope = QcmExamScope.SingleClass(classA),
+            workbook = workbook,
+            selectedColumnIds = emptySet(),
+            chaptersInput = "",
+            filterQuizzesByChapters = false,
+            classes = listOf(classA, classB),
+            roster = rosterWithFullMassar,
+            enrollments = emptyList(),
+            quizzes = emptyList(),
+            attempts = emptyList()
+        )
+        assertEquals(0, reportWrongClass.totalMatchedStudents)
+        assertEquals(0, reportWrongClass.totalAppStudentsInScope)
+        assertEquals(1, reportWrongClass.matchesInOtherClassesCount)
+    }
 }

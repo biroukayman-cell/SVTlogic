@@ -129,7 +129,13 @@ fun QcmExamAnalysisDialog(
                     if (parsed.examColumns.isEmpty()) {
                         workbook = null
                         selectedColumnIds = emptySet()
-                        excelError = context.getString(R.string.qcm_exam_no_columns)
+                        val sheetsSummary = evt.sheets.joinToString(", ") { it.name.ifBlank { "Feuille" } }.ifBlank { "—" }
+                        val rowTotal = evt.sheets.sumOf { s -> s.rows.count { r -> r.any { it.isNotBlank() } } }
+                        excelError = context.getString(
+                            R.string.qcm_exam_diag_no_columns_detail,
+                            sheetsSummary,
+                            rowTotal
+                        )
                     } else {
                         workbook = parsed
                         selectedColumnIds = parsed.examColumns.map { it.id }.toSet()
@@ -467,14 +473,79 @@ fun QcmExamAnalysisDialog(
                         if (report.totalMatchedStudents == 0) {
                             Surface(
                                 color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.55f),
-                                shape = RoundedCornerShape(12.dp)
+                                shape = RoundedCornerShape(14.dp),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.35f))
                             ) {
-                                Text(
-                                    text = stringResource(id = R.string.qcm_exam_no_matches),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onErrorContainer,
-                                    modifier = Modifier.padding(12.dp)
-                                )
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(
+                                        text = if (report.totalAppStudentsInScope == 0) {
+                                            stringResource(id = R.string.qcm_exam_diag_empty_class)
+                                        } else {
+                                            stringResource(id = R.string.qcm_exam_no_matches)
+                                        },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.onErrorContainer
+                                    )
+                                    Text(
+                                        text = stringResource(id = R.string.qcm_exam_diag_excel_count, report.totalExcelStudentsInScope),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onErrorContainer
+                                    )
+                                    Text(
+                                        text = stringResource(
+                                            id = R.string.qcm_exam_diag_app_count,
+                                            report.scopeLabel,
+                                            report.totalAppStudentsInScope
+                                        ),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onErrorContainer
+                                    )
+                                    if (report.excelSampleStudents.isNotEmpty()) {
+                                        Text(
+                                            text = stringResource(
+                                                id = R.string.qcm_exam_diag_sample_excel,
+                                                report.excelSampleStudents.joinToString(" | ")
+                                            ),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onErrorContainer.copy(alpha = 0.85f)
+                                        )
+                                    }
+                                    if (report.appSampleStudents.isNotEmpty()) {
+                                        Text(
+                                            text = stringResource(
+                                                id = R.string.qcm_exam_diag_sample_app,
+                                                report.appSampleStudents.joinToString(" | ")
+                                            ),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onErrorContainer.copy(alpha = 0.85f)
+                                        )
+                                    }
+                                    if (report.matchesInOtherClassesCount > 0 && selectedClassId != null) {
+                                        Spacer(Modifier.height(4.dp))
+                                        FilledTonalButton(
+                                            onClick = {
+                                                selectedClassId = null
+                                                pdfResult = null
+                                            },
+                                            modifier = Modifier
+                                                .heightIn(min = 48.dp)
+                                                .testTag("qcm_exam_switch_all_classes_btn")
+                                        ) {
+                                            Text(
+                                                stringResource(
+                                                    id = R.string.qcm_exam_diag_switch_all,
+                                                    report.matchesInOtherClassesCount
+                                                )
+                                            )
+                                        }
+                                    }
+                                }
                             }
                         } else {
                             Card(
