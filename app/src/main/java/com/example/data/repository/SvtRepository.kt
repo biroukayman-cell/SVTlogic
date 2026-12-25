@@ -845,6 +845,7 @@ class SvtRepository(
         val cleanStudentId = studentId?.trim().orEmpty()
         val cleanMassar = massarNumber.trim()
         val cleanClassId = classId.trim()
+        val hasLikeWildcard = cleanMassar.contains('%') || cleanMassar.contains('_') || cleanMassar.contains('*')
         try {
             if (cleanRosterId.isNotEmpty()) {
                 client.postgrest.from("class_rosters").update({
@@ -865,7 +866,11 @@ class SvtRepository(
                         filter {
                             eq("teacher_id", uid)
                             eq("class_id", cleanClassId)
-                            ilike("massar_code", cleanMassar)
+                            if (hasLikeWildcard) {
+                                eq("massar_code", cleanMassar)
+                            } else {
+                                ilike("massar_code", cleanMassar)
+                            }
                         }
                     }
                 }
@@ -880,6 +885,14 @@ class SvtRepository(
                         filter {
                             eq("teacher_id", uid)
                             eq("student_id", cleanStudentId)
+                            if (cleanClassId.isNotEmpty()) eq("class_id", cleanClassId)
+                            if (cleanMassar.isNotEmpty()) {
+                                if (hasLikeWildcard) {
+                                    eq("massar_code", cleanMassar)
+                                } else {
+                                    ilike("massar_code", cleanMassar)
+                                }
+                            }
                         }
                     }
                 }
@@ -906,7 +919,11 @@ class SvtRepository(
                         filter {
                             eq("teacher_id", uid)
                             eq("class_id", cleanClassId)
-                            ilike("massar_code", cleanMassar)
+                            if (hasLikeWildcard) {
+                                eq("massar_code", cleanMassar)
+                            } else {
+                                ilike("massar_code", cleanMassar)
+                            }
                         }
                     }
                 }

@@ -6,6 +6,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -19,11 +21,14 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Campaign
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Person
@@ -33,6 +38,8 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -54,6 +61,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.core.TeacherAnalyticsLogic
@@ -61,6 +69,7 @@ import com.example.data.model.Announcement
 import com.example.data.model.Enrollment
 import com.example.data.model.PrivateMessage
 import com.example.data.model.RosterStudent
+import com.example.data.model.SvtClass
 import com.example.ui.components.OrderedStudentListSection
 import com.example.ui.components.StudentListSortOption
 import com.example.ui.components.SvtEmptyStateCard
@@ -68,6 +77,7 @@ import com.example.ui.components.SvtHeroBannerCard
 import java.text.SimpleDateFormat
 import java.util.Locale
 
+@OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
 fun AnnouncementsTab(
     isTeacher: Boolean,
@@ -75,6 +85,10 @@ fun AnnouncementsTab(
     announcements: List<Announcement>,
     onPublishAnnouncement: (classId: String, title: String, content: String) -> Unit,
     onDeleteAnnouncement: (Announcement) -> Unit = {},
+    teacherClasses: List<SvtClass> = emptyList(),
+    onPublishAnnouncements: (targetClassIds: List<String>, title: String, content: String) -> Unit = { ids, title, content ->
+        ids.firstOrNull()?.let { onPublishAnnouncement(it, title, content) }
+    },
     isGuestMode: Boolean = false,
     onGuestBlocked: () -> Unit = {}
 ) {
@@ -85,9 +99,13 @@ fun AnnouncementsTab(
         if (isTeacher && selectedClassId != null) announcements.filter { it.classId == selectedClassId }
         else announcements
     }
+    val classNamesById = remember(teacherClasses) {
+        teacherClasses.associate { it.id to it.name }
+    }
     val announcementToDelete = remember(announcementToDeleteId, announcements) {
         announcementToDeleteId?.let { id -> announcements.firstOrNull { it.id == id } }
     }
+    val canCreateAnnouncement = isTeacher && (teacherClasses.isNotEmpty() || selectedClassId != null)
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -103,7 +121,7 @@ fun AnnouncementsTab(
         }
         if (isTeacher) {
             item {
-                if (selectedClassId == null) {
+                if (!canCreateAnnouncement) {
                     Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.tertiaryContainer)) {
                         Text(
                             text = stringResource(id = R.string.no_class_selected),
@@ -160,13 +178,36 @@ fun AnnouncementsTab(
                             }
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(ann.title, style = MaterialTheme.typography.titleMedium)
-                                ann.createdAt?.toDate()?.let { date ->
-                                    val formatted = SimpleDateFormat("dd MMM • HH:mm", Locale.getDefault()).format(date)
-                                    Text(
-                                        text = formatted,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    ann.createdAt?.toDate()?.let { date ->
+                                        val formatted = SimpleDateFormat("dd MMM • HH:mm", Locale.getDefault()).format(date)
+                                        Text(
+                                            text = formatted,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    val classLabel = if (isTeacher && selectedClassId == null) {
+                                        classNamesById[ann.classId]
+                                    } else null
+                                    if (!classLabel.isNullOrBlank()) {
+                                        Surface(
+                                            color = MaterialTheme.colorScheme.secondaryContainer,
+                                            shape = RoundedCornerShape(6.dp)
+                                        ) {
+                                            Text(
+                                                text = classLabel,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                            )
+                                        }
+                                    }
                                 }
                             }
                             if (isTeacher) {
@@ -192,41 +233,155 @@ fun AnnouncementsTab(
         }
     }
 
-    if (showCreateDialog && selectedClassId != null) {
+    if (showCreateDialog && canCreateAnnouncement) {
         var title by remember { mutableStateOf("") }
         var content by remember { mutableStateOf("") }
+        var targetClassIds by remember(selectedClassId, teacherClasses) {
+            mutableStateOf(
+                when {
+                    selectedClassId != null -> setOf(selectedClassId)
+                    teacherClasses.isNotEmpty() -> setOf(teacherClasses.first().id)
+                    else -> emptySet()
+                }
+            )
+        }
+        val allSelected = teacherClasses.isNotEmpty() && targetClassIds.size == teacherClasses.size
+        val canSubmit = title.trim().length >= 2 && content.isNotBlank() && targetClassIds.isNotEmpty()
+
         AlertDialog(
             onDismissRequest = { showCreateDialog = false },
             title = { Text(stringResource(id = R.string.announcement_new)) },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    if (teacherClasses.isNotEmpty()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = stringResource(id = R.string.announcement_target_classes_label),
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                if (teacherClasses.size > 1) {
+                                    TextButton(
+                                        onClick = {
+                                            targetClassIds = if (allSelected) {
+                                                emptySet()
+                                            } else {
+                                                teacherClasses.map { it.id }.toSet()
+                                            }
+                                        },
+                                        modifier = Modifier
+                                            .minimumInteractiveComponentSize()
+                                            .testTag("announcement_select_all_classes_btn")
+                                    ) {
+                                        Text(
+                                            stringResource(
+                                                id = if (allSelected) R.string.announcement_deselect_all
+                                                else R.string.quiz_select_all_classes
+                                            )
+                                        )
+                                    }
+                                }
+                            }
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                teacherClasses.forEach { svtClass ->
+                                    val isSelected = targetClassIds.contains(svtClass.id)
+                                    FilterChip(
+                                        selected = isSelected,
+                                        onClick = {
+                                            targetClassIds = if (isSelected) {
+                                                targetClassIds - svtClass.id
+                                            } else {
+                                                targetClassIds + svtClass.id
+                                            }
+                                        },
+                                        leadingIcon = if (isSelected) {
+                                            {
+                                                Icon(
+                                                    imageVector = Icons.Filled.Check,
+                                                    contentDescription = null,
+                                                    modifier = Modifier.size(16.dp)
+                                                )
+                                            }
+                                        } else null,
+                                        label = {
+                                            Text(
+                                                text = svtClass.name,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        },
+                                        modifier = Modifier
+                                            .minimumInteractiveComponentSize()
+                                            .testTag("announcement_target_class_chip_${svtClass.id}")
+                                    )
+                                }
+                            }
+                            if (targetClassIds.isEmpty()) {
+                                Text(
+                                    text = stringResource(id = R.string.announcement_min_one_class_error),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.error
+                                )
+                            }
+                        }
+                    }
+
                     OutlinedTextField(
                         value = title,
                         onValueChange = { title = it },
-                        label = { Text(stringResource(id = R.string.announcement_title_label)) }
+                        label = { Text(stringResource(id = R.string.announcement_title_label)) },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("announcement_title_input")
                     )
                     OutlinedTextField(
                         value = content,
                         onValueChange = { content = it },
                         label = { Text(stringResource(id = R.string.announcement_content_label)) },
-                        minLines = 3
+                        minLines = 3,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("announcement_content_input")
                     )
                 }
             },
             confirmButton = {
                 Button(
                     onClick = {
-                        if (title.trim().length >= 2 && content.isNotBlank()) {
-                            onPublishAnnouncement(selectedClassId, title.trim(), content.trim())
+                        if (canSubmit) {
+                            onPublishAnnouncements(targetClassIds.toList(), title.trim(), content.trim())
                             showCreateDialog = false
                         }
-                    }
+                    },
+                    enabled = canSubmit,
+                    modifier = Modifier.testTag("announcement_publish_confirm_btn")
                 ) {
-                    Text(stringResource(id = R.string.announcement_publish))
+                    Text(
+                        if (teacherClasses.size > 1) {
+                            stringResource(id = R.string.announcement_publish_classes_count, targetClassIds.size)
+                        } else {
+                            stringResource(id = R.string.announcement_publish)
+                        }
+                    )
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showCreateDialog = false }) {
+                TextButton(
+                    onClick = { showCreateDialog = false },
+                    modifier = Modifier.testTag("announcement_publish_cancel_btn")
+                ) {
                     Text(stringResource(id = R.string.cancel))
                 }
             }

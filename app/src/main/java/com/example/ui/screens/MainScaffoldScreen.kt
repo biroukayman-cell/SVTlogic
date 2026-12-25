@@ -713,9 +713,14 @@ fun MainDashboardScreen(
                                 isTeacher = isTeacher,
                                 selectedClassId = selectedClassId,
                                 announcements = if (isTeacher) teacherAnnouncements else studentAnnouncements,
+                                teacherClasses = if (isTeacher) teacherClasses else emptyList(),
                                 onPublishAnnouncement = { clsId, title, content ->
                                     val notifTitle = context.getString(R.string.tab_announcements)
                                     viewModel.publishAnnouncement(clsId, title, content, notifTitle, title)
+                                },
+                                onPublishAnnouncements = { clsIds, title, content ->
+                                    val notifTitle = context.getString(R.string.tab_announcements)
+                                    viewModel.publishAnnouncementToClasses(clsIds, title, content, notifTitle, title)
                                 },
                                 onDeleteAnnouncement = { ann ->
                                     viewModel.deleteAnnouncement(context, ann)

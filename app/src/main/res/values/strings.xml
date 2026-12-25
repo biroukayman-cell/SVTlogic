@@ -1070,9 +1070,9 @@
     <string name="qcm_exam_open_share_btn">Ouvrir / Partager</string>
     <string name="qcm_exam_quota_badge">100 % local • 0 quota Firebase</string>
     <string name="qcm_exam_close_btn">Fermer</string>
-    <string name="qcm_exam_cat1_short">Cat. 1 (≥14)</string>
-    <string name="qcm_exam_cat2_short">Cat. 2 (10–14)</string>
-    <string name="qcm_exam_cat3_short">Cat. 3 (&lt;10)</string>
+    <string name="qcm_exam_cat1_short">Maîtrisé</string>
+    <string name="qcm_exam_cat2_short">En cours</string>
+    <string name="qcm_exam_cat3_short">Non maîtrisé</string>
     <string name="qcm_exam_diag_excel_count">Excel lu : %1$d élève(s)</string>
     <string name="qcm_exam_diag_app_count">App (%1$s) : %2$d élève(s)</string>
     <string name="qcm_exam_diag_empty_class">Cette classe ne contient aucun élève inscrit dans l\'application. Importez d\'abord la liste de la classe ou sélectionnez « Toutes les classes ».</string>
@@ -1080,4 +1080,9 @@
     <string name="qcm_exam_diag_sample_excel">Ex. Excel : %1$s</string>
     <string name="qcm_exam_diag_sample_app">Ex. App : %1$s</string>
     <string name="qcm_exam_diag_no_columns_detail">Aucune note sur 20 reconnue. Feuilles lues : %1$s (%2$d lignes). Vérifiez que le fichier contient une colonne Massar/Nom et des notes saisies (0 à 20).</string>
+    <string name="announcement_target_classes_label">Classes destinataires</string>
+    <string name="announcement_publish_classes_count">Publier (%1$d classe(s))</string>
+    <string name="announcement_published_classes_success">Annonce publiée dans %1$d classe(s).</string>
+    <string name="announcement_min_one_class_error">Sélectionnez au moins une classe.</string>
+    <string name="announcement_deselect_all">Désélectionner</string>
 </resources>

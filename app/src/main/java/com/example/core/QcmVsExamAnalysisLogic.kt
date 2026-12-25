@@ -53,23 +53,23 @@ enum class StudentExamCategory(
 ) {
     CONSOLIDATION(
         order = 1,
-        labelFr = "Catégorie 1 — Consolidation & Approfondissement",
-        shortLabelFr = "Cat. 1 : Consolidation",
-        criteriaFr = "Moyenne CC ≥ 14/20",
+        labelFr = "Maîtrisé",
+        shortLabelFr = "Maîtrisé",
+        criteriaFr = "Note ≥ 14/20 et participation aux QCM",
         colorRgb = Triple(21, 128, 61)
     ),
     REINFORCEMENT(
         order = 2,
-        labelFr = "Catégorie 2 — Renforcement ciblé",
-        shortLabelFr = "Cat. 2 : Renforcement",
-        criteriaFr = "10 ≤ Moyenne CC < 14/20",
+        labelFr = "En cours de maîtrise",
+        shortLabelFr = "En cours",
+        criteriaFr = "Note entre 10 et 14/20 et participation aux QCM",
         colorRgb = Triple(180, 108, 12)
     ),
     PRIORITY_SUPPORT(
         order = 3,
-        labelFr = "Catégorie 3 — Soutien prioritaire",
-        shortLabelFr = "Cat. 3 : Soutien prioritaire",
-        criteriaFr = "Moyenne CC < 10/20",
+        labelFr = "Non maîtrisé",
+        shortLabelFr = "Non maîtrisé",
+        criteriaFr = "Note < 10/20 ou aucun QCM réalisé",
         colorRgb = Triple(185, 28, 28)
     )
 }
@@ -475,7 +475,8 @@ object QcmVsExamAnalysisLogic {
             }
         }
 
-        // Build StudentQcmExamRow list
+        // Build StudentQcmExamRow list while mapping studentIds safely (never by name)
+        val studentByStudentId = mutableMapOf<String, StudentQcmExamRow>()
         val studentRows = mergedByDirectoryKey.values.map { matchedAcc ->
             val dir = matchedAcc.entry
             val classQuizzes = effectiveQuizzes.filter { it.classId == dir.classId || it.classId.isBlank() }
@@ -494,12 +495,13 @@ object QcmVsExamAnalysisLogic {
             }
 
             val qcmAvg = if (studentQuizScores.isNotEmpty()) studentQuizScores.average() else null
+            val hasQcmParticipation = qcmAvg != null && studentQuizScores.isNotEmpty()
             val examAvg = matchedAcc.examScores.values.average()
             val delta = qcmAvg?.let { examAvg - it }
-            val category = classifyStudentCategory(examAvg)
+            val category = classifyStudentCategory(examAvg, hasQcmParticipation)
             val obs = buildStudentObservation(qcmAvg, examAvg, studentQuizScores.size, classQuizzes.size)
 
-            StudentQcmExamRow(
+            val row = StudentQcmExamRow(
                 studentName = dir.officialName,
                 massarCode = dir.massarCode,
                 classId = dir.classId,
@@ -513,6 +515,8 @@ object QcmVsExamAnalysisLogic {
                 category = category,
                 observationNote = obs
             )
+            dir.studentIds.forEach { sid -> studentByStudentId[sid] = row }
+            row
         }.sortedWith(compareBy<StudentQcmExamRow> { it.category.order }.thenByDescending { it.examAverageOutOf20 })
 
         val totalMatched = studentRows.size
@@ -626,14 +630,7 @@ object QcmVsExamAnalysisLogic {
             )
         }
 
-        // Quiz alignment & top missed questions
-        val studentByStudentId = mutableMapOf<String, StudentQcmExamRow>()
-        for (row in studentRows) {
-            val matchingDir = mergedByDirectoryKey.values.find {
-                it.entry.classId == row.classId && it.entry.officialName == row.studentName
-            }
-            matchingDir?.entry?.studentIds?.forEach { sid -> studentByStudentId[sid] = row }
-        }
+        // Quiz alignment & top missed questions (studentByStudentId populated above by unique directory IDs)
 
         val quizAlignments = effectiveQuizzes.map { quiz ->
             val clsName = classById[quiz.classId]?.name ?: ""
@@ -736,7 +733,11 @@ object QcmVsExamAnalysisLogic {
         )
     }
 
-    internal fun classifyStudentCategory(examAverageOutOf20: Double): StudentExamCategory = when {
+    internal fun classifyStudentCategory(
+        examAverageOutOf20: Double,
+        hasQcmParticipation: Boolean
+    ): StudentExamCategory = when {
+        !hasQcmParticipation -> StudentExamCategory.PRIORITY_SUPPORT
         examAverageOutOf20 >= 14.0 -> StudentExamCategory.CONSOLIDATION
         examAverageOutOf20 >= 10.0 -> StudentExamCategory.REINFORCEMENT
         else -> StudentExamCategory.PRIORITY_SUPPORT
@@ -744,11 +745,11 @@ object QcmVsExamAnalysisLogic {
 
     private fun defaultActionForCategory(cat: StudentExamCategory): String = when (cat) {
         StudentExamCategory.CONSOLIDATION ->
-            "Proposer des exercices d'approfondissement, des analyses documentaires avancées et encourager le tutorat par les pairs."
+            "Proposer des exercices d'approfondissement, des analyses documentaires et encourager l'entraide entre élèves."
         StudentExamCategory.REINFORCEMENT ->
-            "Consolider la méthodologie (analyse, interprétation, rédaction), corriger les erreurs récurrentes et maintenir des QCM réguliers."
+            "Renforcer la méthode de travail (analyse, interprétation, rédaction) et poursuivre les révisions régulières par QCM."
         StudentExamCategory.PRIORITY_SUPPORT ->
-            "Mettre en place une remédiation prioritaire : reprise des notions de base, fiches synthèses et QCM préparatoires obligatoires avant chaque contrôle."
+            "Organiser un soutien prioritaire : reprise des notions essentielles, fiches de synthèse et participation aux QCM avant le prochain contrôle."
     }
 
     private fun buildStudentObservation(
@@ -758,18 +759,18 @@ object QcmVsExamAnalysisLogic {
         totalQuizzes: Int
     ): String {
         if (qcmAvg == null || quizTaken == 0) {
-            return if (examAvg >= 14.0) "Bon acquis (sans QCM)" else "Sans QCM préparatoire"
+            return "Aucun QCM réalisé"
         }
         val delta = examAvg - qcmAvg
         return when {
-            qcmAvg >= 14.0 && examAvg < 11.0 -> "Écart QCM/CC (stress ou rédaction)"
+            qcmAvg >= 14.0 && examAvg < 11.0 -> "Écart important au contrôle"
             qcmAvg < 10.0 && examAvg >= 13.0 -> "Forte progression au contrôle"
-            delta >= 2.5 -> "Progression nette (+${formatDec(delta)})"
+            delta >= 2.5 -> "Belle progression (+${formatDec(delta)})"
             delta <= -2.5 -> "Baisse au contrôle (${formatDec(delta)})"
-            examAvg >= 14.0 && qcmAvg >= 14.0 -> "Maîtrise confirmée"
-            examAvg < 10.0 && qcmAvg < 10.0 -> "Difficulté persistante"
+            examAvg >= 14.0 && qcmAvg >= 14.0 -> "Acquis solides"
+            examAvg < 10.0 && qcmAvg < 10.0 -> "Difficultés persistantes"
             totalQuizzes > 0 && quizTaken < totalQuizzes -> "Participation partielle ($quizTaken/$totalQuizzes)"
-            else -> "Résultats cohérents"
+            else -> "Résultats réguliers"
         }
     }
 
@@ -800,10 +801,10 @@ object QcmVsExamAnalysisLogic {
             )
 
         return listOf(
-            makeStat("high", "Très bien préparés (QCM ≥ 14/20)", high, Triple(21, 128, 61)),
-            makeStat("mid", "Préparation moyenne (10–14/20)", mid, Triple(29, 78, 216)),
-            makeStat("low", "Préparation fragile (QCM < 10/20)", low, Triple(180, 108, 12)),
-            makeStat("none", "Non-participants (0 QCM fait)", none, Triple(185, 28, 28))
+            makeStat("high", "QCM ≥ 14/20", high, Triple(21, 128, 61)),
+            makeStat("mid", "QCM 10 à 14/20", mid, Triple(29, 78, 216)),
+            makeStat("low", "QCM < 10/20", low, Triple(180, 108, 12)),
+            makeStat("none", "Aucun QCM réalisé", none, Triple(185, 28, 28))
         )
     }
 
@@ -841,11 +842,11 @@ object QcmVsExamAnalysisLogic {
         val cat1 = categoryGroups.find { it.category == StudentExamCategory.CONSOLIDATION }
 
         if (cat3 != null && cat3.count > 0) {
-            val names = cat3.students.take(8).joinToString(", ") { it.studentName }
-            val suffix = if (cat3.count > 8) " et ${cat3.count - 8} autre(s)" else ""
+            val nonPartInCat3 = cat3.students.count { it.qcmAverageOutOf20 == null }
+            val extra = if (nonPartInCat3 > 0) " dont $nonPartInCat3 sans QCM" else ""
             actions.add(
-                "Soutien prioritaire (Catégorie 3 — ${cat3.count} élève(s), ${formatDec(cat3.sharePercent)} %) : " +
-                    "organiser une séance de remédiation ciblée pour $names$suffix."
+                "Soutien prioritaire (${cat3.count} élève(s), ${formatDec(cat3.sharePercent)} %$extra) : " +
+                    "reprendre les bases essentielles et accompagner les élèves vers les QCM préparatoires."
             )
         }
 
@@ -856,25 +857,25 @@ object QcmVsExamAnalysisLogic {
         if (falseMastery.isNotEmpty()) {
             val names = falseMastery.take(6).joinToString(", ") { it.studentName }
             actions.add(
-                "Accompagnement méthodologique (${falseMastery.size} élève(s) avec bon QCM mais CC plus bas) : " +
-                    "travailler la gestion du stress, la rédaction scientifique et l'exploitation des documents avec $names."
+                "Accompagnement méthodologique (${falseMastery.size} élève(s) avec de bons QCM mais une note plus faible au contrôle) : " +
+                    "travailler la rédaction scientifique et l'exploitation des documents avec $names."
             )
         }
 
         if (nonParticipants.isNotEmpty()) {
             val gainText = if (qcmGain != null && qcmGain > 0.2) {
-                " (les élèves ayant préparé via QCM gagnent en moyenne +${formatDec(qcmGain)} pt/20 au contrôle)"
+                " (les élèves ayant préparé par QCM obtiennent en moyenne +${formatDec(qcmGain)} pt/20 au contrôle)"
             } else ""
             actions.add(
-                "Mobilisation pré-contrôle : ${nonParticipants.size} élève(s) n'ont fait aucun QCM avant le contrôle$gainText. " +
-                    "Rendre au moins 1 QCM de révision obligatoire avant la prochaine évaluation."
+                "Mobilisation avant le contrôle : ${nonParticipants.size} élève(s) n'ont réalisé aucun QCM$gainText. " +
+                    "Demander au moins un QCM de révision avant la prochaine évaluation."
             )
         }
 
         val weakQuizzes = quizAlignments.filter { it.attemptStudentCount > 0 && it.avgScoreOutOf20 < 11.0 }.take(3)
         if (weakQuizzes.isNotEmpty()) {
             val list = weakQuizzes.joinToString(" ; ") { "${it.quizTitle} (${formatDec(it.avgScoreOutOf20)}/20)" }
-            actions.add("Notions à retravailler en priorité d'après les QCM préparatoires : $list.")
+            actions.add("Notions à reprendre en priorité : $list.")
         }
 
         val topQuestions = quizAlignments
@@ -883,27 +884,27 @@ object QcmVsExamAnalysisLogic {
             .take(3)
         if (topQuestions.isNotEmpty()) {
             val qText = topQuestions.joinToString(" ; ") { (title, mq) ->
-                "$title (Q${mq.questionIndex + 1} : ${formatDec(mq.errorRatePercent)} % d'erreurs)"
+                "$title (question ${mq.questionIndex + 1} : ${formatDec(mq.errorRatePercent)} % d'erreurs)"
             }
-            actions.add("Correction collective recommandée sur les questions les plus échouées : $qText.")
+            actions.add("Correction collective conseillée sur : $qText.")
         }
 
         if (cat2 != null && cat2.count > 0) {
             actions.add(
-                "Renforcement ciblé (Catégorie 2 — ${cat2.count} élève(s), ${formatDec(cat2.sharePercent)} %) : " +
-                    "proposer des exercices gradués et des corrigés commentés pour consolider les acquis."
+                "En cours de maîtrise (${cat2.count} élève(s), ${formatDec(cat2.sharePercent)} %) : " +
+                    "proposer des exercices progressifs et des corrigés guidés pour stabiliser les acquis."
             )
         }
 
         if (cat1 != null && cat1.count > 0) {
             actions.add(
-                "Consolidation & valorisation (Catégorie 1 — ${cat1.count} élève(s), ${formatDec(cat1.sharePercent)} %) : " +
-                    "confier des défis d'approfondissement ou du tutorat par les pairs."
+                "Maîtrisé (${cat1.count} élève(s), ${formatDec(cat1.sharePercent)} %) : " +
+                    "proposer des activités d'approfondissement ou du tutorat entre camarades."
             )
         }
 
         if (chaptersInput.isNotBlank()) {
-            actions.add("Suivi des chapitres évalués : planifier un court QCM de vérification sur « ${chaptersInput.trim()} » après la séance de correction.")
+            actions.add("Suivi des chapitres évalués : prévoir un court QCM de vérification sur « ${chaptersInput.trim()} » après la correction.")
         }
 
         return actions
@@ -919,19 +920,16 @@ object QcmVsExamAnalysisLogic {
         if (qcmGain != null && participantCount > 0 && nonParticipantCount > 0) {
             val sign = if (qcmGain >= 0) "+" else ""
             val trend = when {
-                qcmGain >= 1.5 -> "Impact nettement positif des QCM préparatoires"
-                qcmGain >= 0.3 -> "Tendance favorable chez les élèves actifs sur les QCM"
-                qcmGain <= -0.5 -> "Résultats des non-participants supérieurs : vérifier le niveau ou la durée des QCM"
-                else -> "Écart faible entre participants et non-participants"
+                qcmGain >= 1.5 -> "La préparation par QCM avant le contrôle montre un effet nettement positif"
+                qcmGain >= 0.3 -> "Les élèves ayant révisé avec les QCM obtiennent de meilleurs résultats"
+                qcmGain <= -0.5 -> "Les notes restent proches ou supérieures chez les élèves sans QCM : vérifier la difficulté des exercices préparatoires"
+                else -> "L'écart moyen entre participants et non-participants reste modéré"
             }
-            parts.add("$trend ($sign${formatDec(qcmGain)} pt/20 en moyenne au contrôle).")
+            parts.add("$trend ($sign${formatDec(qcmGain)} pt/20 au contrôle).")
         } else if (participantCount == 0) {
-            parts.add("Aucun QCM n'a encore été réalisé par les élèves appariés.")
+            parts.add("Aucun élève de ce groupe n'a encore réalisé de QCM préparatoire.")
         } else {
-            parts.add("Tous les élèves appariés ont participé aux QCM préparatoires avant le contrôle.")
-        }
-        if (pearsonR != null) {
-            parts.add("Corrélation QCM/CC : r = ${formatDec(pearsonR)} (${interpretPearsonR(pearsonR, participantCount)}).")
+            parts.add("Tous les élèves évalués ont participé aux QCM préparatoires avant le contrôle.")
         }
         return parts.joinToString(" ")
     }
@@ -1314,7 +1312,13 @@ object QcmVsExamAnalysisLogic {
         for (r in roster) {
             val normM = normalizeMassar(r.massarNumber)
             val normN = normalizeText(r.fullName)
-            val key = "${r.classId}|${normM.ifBlank { normN }}"
+            val uniqueSuffix = when {
+                normM.isNotBlank() -> "M|$normM"
+                r.id.isNotBlank() -> "R|${r.id}"
+                r.studentUid.isNotBlank() -> "U|${r.studentUid}"
+                else -> "N|$normN"
+            }
+            val key = "${r.classId}|$uniqueSuffix"
             val ids = linkedSetOf<String>()
             if (r.studentUid.isNotBlank()) ids.add(r.studentUid)
             if (r.id.isNotBlank()) ids.add(r.id)
@@ -1334,22 +1338,52 @@ object QcmVsExamAnalysisLogic {
         for (e in enrollments) {
             val normM = normalizeMassar(e.massarNumber)
             val normN = normalizeText(e.studentName)
-            val existingKey = byKey.entries.firstOrNull { (_, entry) ->
-                entry.classId == e.classId && (
-                    (normM.isNotBlank() && entry.normalizedMassar == normM) ||
-                        (normN.isNotBlank() && entry.normalizedName == normN)
-                    )
-            }?.key
+            // Priority 1: Exact Massar match inside the same class
+            var existingKey = if (normM.isNotBlank()) {
+                byKey.entries.firstOrNull { (_, entry) ->
+                    entry.classId == e.classId && entry.normalizedMassar.isNotBlank() && entry.normalizedMassar == normM
+                }?.key
+            } else null
+
+            // Priority 2: Exact student UID match inside the same class ONLY when Massar codes do not conflict
+            if (existingKey == null && e.studentId.isNotBlank()) {
+                existingKey = byKey.entries.firstOrNull { (_, entry) ->
+                    entry.classId == e.classId &&
+                        e.studentId in entry.studentIds &&
+                        !(normM.isNotBlank() && entry.normalizedMassar.isNotBlank() && entry.normalizedMassar != normM)
+                }?.key
+            }
+
+            // Priority 3: Name match ONLY when at least one Massar is blank AND the match is unique
+            if (existingKey == null && normN.isNotBlank()) {
+                val candidates = byKey.entries.filter { (_, entry) ->
+                    entry.classId == e.classId &&
+                        entry.normalizedName == normN &&
+                        (normM.isBlank() || entry.normalizedMassar.isBlank())
+                }
+                if (candidates.size == 1) {
+                    existingKey = candidates.first().key
+                }
+            }
+
             if (existingKey != null) {
                 val old = byKey[existingKey]!!
                 val mergedIds = old.studentIds + setOfNotNull(e.studentId.takeIf { it.isNotBlank() })
+                val mergedMassar = old.massarCode.ifBlank { e.massarNumber }
                 byKey[existingKey] = old.copy(
                     studentIds = mergedIds,
                     officialName = old.officialName.ifBlank { e.studentName },
-                    massarCode = old.massarCode.ifBlank { e.massarNumber }
+                    massarCode = mergedMassar,
+                    normalizedMassar = old.normalizedMassar.ifBlank { normalizeMassar(mergedMassar) }
                 )
             } else {
-                val key = "${e.classId}|${normM.ifBlank { normN }}"
+                val uniqueSuffix = when {
+                    normM.isNotBlank() -> "M|$normM"
+                    e.id.isNotBlank() -> "E|${e.id}"
+                    e.studentId.isNotBlank() -> "U|${e.studentId}"
+                    else -> "N|$normN"
+                }
+                val key = "${e.classId}|$uniqueSuffix"
                 byKey[key] = StudentDirectoryEntry(
                     key = key,
                     classId = e.classId,
@@ -1387,37 +1421,51 @@ object QcmVsExamAnalysisLogic {
                 if (digitMatches.size == 1) return digitMatches.first()
             }
         }
-        // Priority 2: Exact normalized full name
-        if (row.normalizedName.isNotBlank()) {
-            val exactName = directory.firstOrNull { it.normalizedName == row.normalizedName }
-            if (exactName != null) return exactName
 
-            // Priority 2b: Space-free compact name (handles "عبدالله" vs "عبد الله", "ELIDRISSI" vs "EL IDRISSI")
+        // Prevent cross-student name confusion: when the row has a Massar code that didn't match,
+        // only allow name fallback against directory entries that have NO Massar code.
+        val namePool = if (row.normalizedMassar.isNotBlank()) {
+            directory.filter { it.normalizedMassar.isBlank() }
+        } else {
+            directory
+        }
+
+        if (row.normalizedName.isNotBlank() && namePool.isNotEmpty()) {
+            // Priority 2: Unique exact normalized full name
+            val exactMatches = namePool.filter { it.normalizedName == row.normalizedName }
+            if (exactMatches.size == 1) return exactMatches.first()
+            if (exactMatches.size > 1) return null
+
+            // Priority 2b: Unique space-free compact name
             val rowCompact = row.normalizedName.replace(" ", "")
             if (rowCompact.length >= 5) {
-                val compactMatch = directory.firstOrNull {
+                val compactMatches = namePool.filter {
                     it.normalizedName.replace(" ", "") == rowCompact
                 }
-                if (compactMatch != null) return compactMatch
+                if (compactMatches.size == 1) return compactMatches.first()
+                if (compactMatches.size > 1) return null
             }
 
-            // Priority 3: Same name tokens (handles "NOM Prénom" vs "Prénom NOM")
+            // Priority 3: Unique same name tokens (handles "NOM Prénom" vs "Prénom NOM")
             val rowTokens = row.normalizedName.split(' ').filter { it.length >= 2 }.toSet()
             if (rowTokens.size >= 2) {
-                val tokenMatch = directory.firstOrNull { entry ->
+                val tokenMatches = namePool.filter { entry ->
                     entry.nameTokens.isNotEmpty() && entry.nameTokens == rowTokens
                 }
-                if (tokenMatch != null) return tokenMatch
+                if (tokenMatches.size == 1) return tokenMatches.first()
+                if (tokenMatches.size > 1) return null
 
-                // Priority 4: Strong subset overlap (≥ 2 shared tokens covering ≥ 75%)
-                val bestOverlap = directory.mapNotNull { entry ->
+                // Priority 4: Strong subset overlap (≥ 2 shared tokens covering ≥ 75%, must be unique best)
+                val ranked = namePool.mapNotNull { entry ->
                     val common = entry.nameTokens.intersect(rowTokens).size
                     val minSize = minOf(entry.nameTokens.size, rowTokens.size)
                     if (common >= 2 && minSize > 0 && common.toDouble() / minSize >= 0.75) {
                         entry to common
                     } else null
-                }.maxByOrNull { it.second }?.first
-                if (bestOverlap != null) return bestOverlap
+                }.sortedByDescending { it.second }
+                if (ranked.isNotEmpty() && (ranked.size == 1 || ranked[0].second > ranked[1].second)) {
+                    return ranked.first().first
+                }
             }
         }
         return null

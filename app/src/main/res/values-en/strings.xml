@@ -1070,9 +1070,9 @@
     <string name="qcm_exam_open_share_btn">Open / Share</string>
     <string name="qcm_exam_quota_badge">100% local • 0 Firebase quota</string>
     <string name="qcm_exam_close_btn">Close</string>
-    <string name="qcm_exam_cat1_short">Cat. 1 (≥14)</string>
-    <string name="qcm_exam_cat2_short">Cat. 2 (10–14)</string>
-    <string name="qcm_exam_cat3_short">Cat. 3 (&lt;10)</string>
+    <string name="qcm_exam_cat1_short">Mastered</string>
+    <string name="qcm_exam_cat2_short">In progress</string>
+    <string name="qcm_exam_cat3_short">Not mastered</string>
     <string name="qcm_exam_diag_excel_count">Excel read: %1$d student(s)</string>
     <string name="qcm_exam_diag_app_count">App (%1$s): %2$d student(s)</string>
     <string name="qcm_exam_diag_empty_class">This class has no students enrolled in the app yet. Import the class roster first or select "All classes".</string>
@@ -1080,4 +1080,9 @@
     <string name="qcm_exam_diag_sample_excel">Excel sample: %1$s</string>
     <string name="qcm_exam_diag_sample_app">App sample: %1$s</string>
     <string name="qcm_exam_diag_no_columns_detail">No grades out of 20 recognized. Sheets read: %1$s (%2$d rows). Make sure the file has a Massar/Name column and filled grades (0 to 20).</string>
+    <string name="announcement_target_classes_label">Target classes</string>
+    <string name="announcement_publish_classes_count">Publish (%1$d class(es))</string>
+    <string name="announcement_published_classes_success">Announcement published to %1$d class(es).</string>
+    <string name="announcement_min_one_class_error">Select at least one class.</string>
+    <string name="announcement_deselect_all">Clear</string>
 </resources>

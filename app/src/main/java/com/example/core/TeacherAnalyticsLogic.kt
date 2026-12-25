@@ -234,14 +234,6 @@ object TeacherAnalyticsLogic {
         }
 
         fun findMatch(candidates: List<RosterStudent>): RosterStudent? {
-            if (cleanStudentId.isNotEmpty()) {
-                val byUid = candidates.firstOrNull {
-                    it.studentUid.isNotBlank() &&
-                        it.studentUid == cleanStudentId &&
-                        it.fullName.isNotBlank()
-                }
-                if (byUid != null) return byUid
-            }
             if (effectiveMassar.isNotEmpty()) {
                 val byMassar = candidates.firstOrNull {
                     it.massarNumber.isNotBlank() &&
@@ -249,6 +241,16 @@ object TeacherAnalyticsLogic {
                         it.fullName.isNotBlank()
                 }
                 if (byMassar != null) return byMassar
+            }
+            if (cleanStudentId.isNotEmpty()) {
+                val byUid = candidates.firstOrNull {
+                    it.studentUid.isNotBlank() &&
+                        it.studentUid == cleanStudentId &&
+                        it.fullName.isNotBlank() &&
+                        (effectiveMassar.isEmpty() || it.massarNumber.isBlank() ||
+                            it.massarNumber.equals(effectiveMassar, ignoreCase = true))
+                }
+                if (byUid != null) return byUid
             }
             return null
         }

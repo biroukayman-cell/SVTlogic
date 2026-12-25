@@ -1482,9 +1482,15 @@ fun ProfileAndBadgesTab(
                                         ),
                                         tagPrefix = "profile_roster_${svtClass.id}"
                                     ) { _, roster ->
-                                        val linkedEnrollment = classEnrollments.firstOrNull {
-                                            it.studentId == roster.studentUid ||
-                                                it.massarNumber.equals(roster.massarNumber, ignoreCase = true)
+                                        val linkedEnrollment = classEnrollments.firstOrNull { enr ->
+                                            val massarBothPresent = roster.massarNumber.isNotBlank() && enr.massarNumber.isNotBlank()
+                                            val massarMatches = massarBothPresent &&
+                                                enr.massarNumber.equals(roster.massarNumber, ignoreCase = true)
+                                            val uidMatches = roster.studentUid.isNotBlank() &&
+                                                enr.studentId.isNotBlank() &&
+                                                enr.studentId == roster.studentUid &&
+                                                (!massarBothPresent || massarMatches)
+                                            massarMatches || uidMatches
                                         }
                                         val resolvedAvatarStudentId = roster.studentUid.ifBlank { linkedEnrollment?.studentId.orEmpty() }
                                         val studentAvatarUrl = studentAvatars[resolvedAvatarStudentId]
@@ -1706,10 +1712,15 @@ fun ProfileAndBadgesTab(
                                 ),
                                 tagPrefix = "profile_approved_${svtClass.id}"
                             ) { _, enrollment ->
-                                val matchingRoster = classRoster.firstOrNull {
-                                    it.studentUid == enrollment.studentId ||
-                                        (enrollment.massarNumber.isNotBlank() &&
-                                            it.massarNumber.equals(enrollment.massarNumber, ignoreCase = true))
+                                val matchingRoster = classRoster.firstOrNull { r ->
+                                    val massarBothPresent = enrollment.massarNumber.isNotBlank() && r.massarNumber.isNotBlank()
+                                    val massarMatches = massarBothPresent &&
+                                        r.massarNumber.equals(enrollment.massarNumber, ignoreCase = true)
+                                    val uidMatches = enrollment.studentId.isNotBlank() &&
+                                        r.studentUid.isNotBlank() &&
+                                        r.studentUid == enrollment.studentId &&
+                                        (!massarBothPresent || massarMatches)
+                                    massarMatches || uidMatches
                                 }
                                 val approvedOfficialName = TeacherAnalyticsLogic.resolveOfficialStudentName(
                                     studentId = enrollment.studentId,

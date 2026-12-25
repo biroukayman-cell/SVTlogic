@@ -1070,9 +1070,9 @@
     <string name="qcm_exam_open_share_btn">فتح / مشاركة</string>
     <string name="qcm_exam_quota_badge">محلي 100% • 0 حصة Firebase</string>
     <string name="qcm_exam_close_btn">إغلاق</string>
-    <string name="qcm_exam_cat1_short">الفئة 1 (≥14)</string>
-    <string name="qcm_exam_cat2_short">الفئة 2 (10–14)</string>
-    <string name="qcm_exam_cat3_short">الفئة 3 (&lt;10)</string>
+    <string name="qcm_exam_cat1_short">متمكن</string>
+    <string name="qcm_exam_cat2_short">في طور التمكن</string>
+    <string name="qcm_exam_cat3_short">غير متمكن</string>
     <string name="qcm_exam_diag_excel_count">تمت قراءة Excel: %1$d تلميذ(اً)</string>
     <string name="qcm_exam_diag_app_count">التطبيق (%1$s): %2$d تلميذ(اً)</string>
     <string name="qcm_exam_diag_empty_class">هذا القسم لا يحتوي على أي تلميذ مسجل في التطبيق. استورد لائحة القسم أولاً أو اختر « جميع الأقسام ».</string>
@@ -1080,4 +1080,9 @@
     <string name="qcm_exam_diag_sample_excel">مثال Excel: %1$s</string>
     <string name="qcm_exam_diag_sample_app">مثال التطبيق: %1$s</string>
     <string name="qcm_exam_diag_no_columns_detail">لم يتم العثور على نقط على 20. الأوراق المقروءة: %1$s (%2$d سطراً). تأكد من وجود عمود مسار/الاسم ونقط (0 إلى 20).</string>
+    <string name="announcement_target_classes_label">الأقسام المستهدفة</string>
+    <string name="announcement_publish_classes_count">نشر (%1$d أقسام)</string>
+    <string name="announcement_published_classes_success">تم نشر الإعلان في %1$d أقسام.</string>
+    <string name="announcement_min_one_class_error">اختر قسماً واحداً على الأقل.</string>
+    <string name="announcement_deselect_all">إلغاء التحديد</string>
 </resources>

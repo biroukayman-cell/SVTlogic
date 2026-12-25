@@ -2918,19 +2918,45 @@ class SvtMainViewModel(
         notifTitle: String,
         notifBody: String
     ) {
-        val approvedIds = teacherEnrollments.value
-            .filter { it.classId == classId && it.status == "approved" }
-            .map { it.studentId }
+        publishAnnouncementToClasses(
+            targetClassIds = listOf(classId),
+            title = title,
+            content = content,
+            notifTitle = notifTitle,
+            notifBody = notifBody
+        )
+    }
+
+    fun publishAnnouncementToClasses(
+        targetClassIds: List<String>,
+        title: String,
+        content: String,
+        notifTitle: String,
+        notifBody: String
+    ) {
+        val cleanClassIds = targetClassIds.map { it.trim() }.filter { it.isNotBlank() }.distinct()
+        if (cleanClassIds.isEmpty()) return
         viewModelScope.launch {
             try {
-                repository.createAnnouncement(
-                    classId = classId,
-                    title = title,
-                    content = content,
-                    approvedStudentIds = approvedIds,
-                    notifTitle = notifTitle,
-                    notifBody = notifBody
-                )
+                for (classId in cleanClassIds) {
+                    val approvedIds = teacherEnrollments.value
+                        .filter { it.classId == classId && it.status == "approved" }
+                        .map { it.studentId }
+                    repository.createAnnouncement(
+                        classId = classId,
+                        title = title,
+                        content = content,
+                        approvedStudentIds = approvedIds,
+                        notifTitle = notifTitle,
+                        notifBody = notifBody
+                    )
+                }
+                if (cleanClassIds.size > 1) {
+                    _statusMessage.value = context.getString(
+                        R.string.announcement_published_classes_success,
+                        cleanClassIds.size
+                    )
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {

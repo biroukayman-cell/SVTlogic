@@ -280,4 +280,90 @@ class QcmVsExamAnalysisLogicTest {
         assertEquals(0, reportWrongClass.totalAppStudentsInScope)
         assertEquals(1, reportWrongClass.matchesInOtherClassesCount)
     }
+
+    @Test
+    fun analyze_putsHighScoringNonParticipantInNotMasteredCategory() {
+        val sheets = listOf(
+            ParsedExcelSheet(
+                name = "2BAC SVT 1",
+                rows = listOf(
+                    listOf("Massar", "Nom complet", "CC1"),
+                    listOf("M1001", "Amina El Idrissi", "16,0"), // QCM done + >=14 -> Maîtrisé
+                    listOf("M1002", "Youssef Benali", "12,0"),   // QCM done + 10..14 -> En cours
+                    listOf("M1003", "Salma Chraibi", "17,5")     // NO QCM -> Non maîtrisé (3rd category!)
+                )
+            )
+        )
+        val workbook = QcmVsExamAnalysisLogic.extractGradeColumnsFromSheets("cc1.xlsx", sheets)
+        val report = QcmVsExamAnalysisLogic.analyze(
+            scope = QcmExamScope.SingleClass(classA),
+            workbook = workbook,
+            selectedColumnIds = setOf("cc1"),
+            chaptersInput = "",
+            filterQuizzesByChapters = false,
+            classes = listOf(classA),
+            roster = roster.filter { it.classId == "c1" },
+            enrollments = enrollments,
+            quizzes = quizzes,
+            attempts = attempts
+        )
+        val salma = report.studentRows.first { it.massarCode == "M1003" }
+        assertEquals(StudentExamCategory.PRIORITY_SUPPORT, salma.category)
+        assertEquals("Non maîtrisé", salma.category.labelFr)
+        assertEquals("Aucun QCM réalisé", salma.observationNote)
+
+        val amina = report.studentRows.first { it.massarCode == "M1001" }
+        assertEquals(StudentExamCategory.CONSOLIDATION, amina.category)
+        assertEquals("Maîtrisé", amina.category.labelFr)
+
+        val youssef = report.studentRows.first { it.massarCode == "M1002" }
+        assertEquals(StudentExamCategory.REINFORCEMENT, youssef.category)
+        assertEquals("En cours de maîtrise", youssef.category.labelFr)
+    }
+
+    @Test
+    fun analyze_keepsHomonymStudentsWithDifferentMassarCodesCompletelySeparate() {
+        val homonymRoster = listOf(
+            RosterStudent(id = "r1", classId = "c1", className = "2BAC SVT 1", fullName = "Ahmed Benali", massarNumber = "M10010001", studentUid = "u1"),
+            RosterStudent(id = "r2", classId = "c1", className = "2BAC SVT 1", fullName = "Ahmed Benali", massarNumber = "M10020002", studentUid = "u2")
+        )
+        val homonymEnrollments = listOf(
+            Enrollment(id = "e1", studentId = "u1", classId = "c1", status = "approved", studentName = "Ahmed Benali", massarNumber = "M10010001"),
+            Enrollment(id = "e2", studentId = "u2", classId = "c1", status = "approved", studentName = "Ahmed Benali", massarNumber = "M10020002")
+        )
+        val sheets = listOf(
+            ParsedExcelSheet(
+                name = "2BAC SVT 1",
+                rows = listOf(
+                    listOf("Massar", "Nom complet", "CC1"),
+                    listOf("M10010001", "Ahmed Benali", "17,0"),
+                    listOf("M10020002", "Ahmed Benali", "8,5")
+                )
+            )
+        )
+        val workbook = QcmVsExamAnalysisLogic.extractGradeColumnsFromSheets("cc1.xlsx", sheets)
+        val report = QcmVsExamAnalysisLogic.analyze(
+            scope = QcmExamScope.SingleClass(classA),
+            workbook = workbook,
+            selectedColumnIds = setOf("cc1"),
+            chaptersInput = "",
+            filterQuizzesByChapters = false,
+            classes = listOf(classA),
+            roster = homonymRoster,
+            enrollments = homonymEnrollments,
+            quizzes = quizzes.filter { it.classId == "c1" },
+            attempts = attempts // u1 scored 18/20, u2 scored 12/20
+        )
+
+        assertEquals(2, report.totalMatchedStudents)
+        val first = report.studentRows.first { it.massarCode == "M10010001" }
+        val second = report.studentRows.first { it.massarCode == "M10020002" }
+        assertEquals(17.0, first.examAverageOutOf20, 0.01)
+        assertEquals(18.0, first.qcmAverageOutOf20!!, 0.01)
+        assertEquals(StudentExamCategory.CONSOLIDATION, first.category)
+
+        assertEquals(8.5, second.examAverageOutOf20, 0.01)
+        assertEquals(12.0, second.qcmAverageOutOf20!!, 0.01)
+        assertEquals(StudentExamCategory.PRIORITY_SUPPORT, second.category)
+    }
 }
