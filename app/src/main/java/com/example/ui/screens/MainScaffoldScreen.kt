@@ -986,6 +986,7 @@ fun MainDashboardScreen(
             currentLanguage = currentLanguage,
             roster = teacherRoster,
             enrollments = teacherEnrollments,
+            teacherName = profile.fullName,
             onDismiss = { promptErrorsQuizId = null }
         )
     }

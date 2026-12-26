@@ -758,9 +758,9 @@
     <string name="teacher_answers_empty_detail">Aucun détail question par question disponible pour cette copie.</string>
 
     <!-- Prompt d'analyse externe par IA d'une classe -->
-    <string name="teacher_ai_analysis_btn">Prompt d\'analyse IA</string>
-    <string name="teacher_ai_analysis_dialog_title">Prompt d\'analyse IA — %1$s</string>
-    <string name="teacher_ai_prompt_subtitle">Copiez ce prompt contenant les résultats de vos classes et collez-le dans une application IA externe (ChatGPT, Gemini, Claude…).</string>
+    <string name="teacher_ai_analysis_btn">Rapport PDF complet</string>
+    <string name="teacher_ai_analysis_dialog_title">Rapport d\'analyse — %1$s</string>
+    <string name="teacher_ai_prompt_subtitle">Généré directement dans l\'application avec l\'analyse de chaque classe et les erreurs détaillées de chaque QCM (sans IA externe, sans consommation de quota).</string>
     <string name="teacher_ai_prompt_all_classes">Toutes les classes (%1$d)</string>
     <string name="teacher_ai_prompt_copy">Copier le prompt</string>
     <string name="teacher_ai_prompt_copied">Prompt d\'analyse copié ! Collez-le dans votre application IA externe.</string>
@@ -779,7 +779,7 @@
     <string name="teacher_ai_analysis_offline_error">Connexion Internet requise pour lancer l\'analyse par IA.</string>
     <string name="teacher_ai_analysis_error">Impossible de générer l\'analyse IA : %1$s</string>
     <string name="teacher_ai_analysis_appcheck_error">Vérification App Check / reCAPTCHA refusée pour l\'analyse IA (%1$s). Vérifiez la connexion Internet et les services Google Play.</string>
-    <string name="teacher_ai_download_pdf">Télécharger PDF</string>
+    <string name="teacher_ai_download_pdf">Générer le rapport PDF</string>
     <string name="teacher_ai_pdf_saved">PDF enregistré dans Téléchargements : %1$s</string>
     <string name="teacher_ai_pdf_saved_generic">PDF enregistré avec succès.</string>
     <string name="teacher_ai_pdf_error">Impossible de générer le PDF : %1$s</string>
@@ -789,10 +789,10 @@
     <string name="teacher_ai_pdf_prompt_section">Prompt d\'analyse complet</string>
 
     <!-- Prompt d'erreurs fréquentes par QCM (IA externe) -->
-    <string name="teacher_quiz_ai_errors_section_header">Prompt erreurs fréquentes par QCM (IA externe)</string>
-    <string name="teacher_quiz_ai_errors_section_desc">Copiez pour chaque QCM un prompt détaillé des erreurs fréquentes des élèves afin de l\'analyser sur une IA externe.</string>
-    <string name="teacher_quiz_ai_errors_btn">Copier prompt erreurs IA</string>
-    <string name="teacher_quiz_ai_errors_dialog_title">Prompt erreurs — %1$s</string>
+    <string name="teacher_quiz_ai_errors_section_header">Analyse des erreurs par QCM</string>
+    <string name="teacher_quiz_ai_errors_section_desc">Générez directement un rapport PDF visuel des erreurs fréquentes pour chaque QCM (sans IA externe, sans consommation de quota).</string>
+    <string name="teacher_quiz_ai_errors_btn">Rapport PDF erreurs</string>
+    <string name="teacher_quiz_ai_errors_dialog_title">Analyse erreurs — %1$s</string>
     <string name="teacher_quiz_ai_errors_loading">Préparation du prompt…</string>
     <string name="teacher_quiz_ai_errors_summary_title">Synthèse globale du QCM</string>
     <string name="teacher_quiz_ai_errors_list_title">Erreurs fréquentes des élèves</string>
@@ -1085,4 +1085,11 @@
     <string name="announcement_published_classes_success">Annonce publiée dans %1$d classe(s).</string>
     <string name="announcement_min_one_class_error">Sélectionnez au moins une classe.</string>
     <string name="announcement_deselect_all">Désélectionner</string>
+    <string name="direct_quiz_report_subtitle">Généré directement dans l\'application avec graphiques, erreurs question par question et pistes de remédiation (sans IA externe, sans consommation de quota).</string>
+    <string name="direct_report_pill_students">Élèves : %1$d</string>
+    <string name="direct_report_pill_avg">Moy. : %1$s</string>
+    <string name="direct_report_pill_err">Erreurs : %1$s</string>
+    <string name="direct_report_pill_quizzes_errors">Erreurs QCM : %1$d/%2$d</string>
+    <string name="direct_report_inactive_note">Dont %1$d élève(s) sans QCM inclus dans « Non maîtrisé ».</string>
+    <string name="direct_report_errors_included_title">Erreurs fréquentes incluses dans ce PDF</string>
 </resources>

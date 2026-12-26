@@ -758,9 +758,9 @@
     <string name="teacher_answers_empty_detail">لا تتوفر تفاصيل الإجابة لكل سؤال لهذه المحاولة.</string>
 
     <!-- موجه التحليل الخارجي بالذكاء الاصطناعي للقسم -->
-    <string name="teacher_ai_analysis_btn">نسخ موجه تحليل الذكاء الاصطناعي</string>
-    <string name="teacher_ai_analysis_dialog_title">موجه التحليل — %1$s</string>
-    <string name="teacher_ai_prompt_subtitle">انسخ هذا الموجه الذي يتضمن نتائج أقسامك والصقه في تطبيق ذكاء اصطناعي خارجي (ChatGPT أو Gemini أو Claude…).</string>
+    <string name="teacher_ai_analysis_btn">تقرير PDF شامل</string>
+    <string name="teacher_ai_analysis_dialog_title">تقرير التحليل — %1$s</string>
+    <string name="teacher_ai_prompt_subtitle">يُنشأ مباشرة داخل التطبيق شاملاً تحليل كل قسم وأخطاء كل رائز بالتفصيل (بدون ذكاء اصطناعي خارجي وبدون استهلاك الحصة).</string>
     <string name="teacher_ai_prompt_all_classes">جميع الأقسام (%1$d)</string>
     <string name="teacher_ai_prompt_copy">نسخ الموجه</string>
     <string name="teacher_ai_prompt_copied">تم نسخ موجه التحليل! الصقه في تطبيق الذكاء الاصطناعي الخارجي.</string>
@@ -779,7 +779,7 @@
     <string name="teacher_ai_analysis_offline_error">يلزم الاتصال بالإنترنت لتشغيل التحليل بالذكاء الاصطناعي.</string>
     <string name="teacher_ai_analysis_error">تعذر إنشاء التحليل بالذكاء الاصطناعي: %1$s</string>
     <string name="teacher_ai_analysis_appcheck_error">تعذر التحقق من App Check / reCAPTCHA لتحليل الذكاء الاصطناعي (%1$s). تحقق من الاتصال بالإنترنت وخدمات Google Play.</string>
-    <string name="teacher_ai_download_pdf">تحميل PDF</string>
+    <string name="teacher_ai_download_pdf">توليد تقرير PDF</string>
     <string name="teacher_ai_pdf_saved">تم حفظ ملف PDF في التنزيلات: %1$s</string>
     <string name="teacher_ai_pdf_saved_generic">تم حفظ ملف PDF بنجاح.</string>
     <string name="teacher_ai_pdf_error">تعذر إنشاء ملف PDF: %1$s</string>
@@ -789,10 +789,10 @@
     <string name="teacher_ai_pdf_prompt_section">موجه التحليل الكامل</string>
 
     <!-- موجه الأخطاء الشائعة لكل اختبار (ذكاء اصطناعي خارجي) -->
-    <string name="teacher_quiz_ai_errors_section_header">موجه الأخطاء الشائعة لكل اختبار (ذكاء اصطناعي خارجي)</string>
-    <string name="teacher_quiz_ai_errors_section_desc">انسخ لكل اختبار موجهاً مفصلاً لأخطاء التلاميذ المتكررة لتحليله عبر تطبيق ذكاء اصطناعي خارجي.</string>
-    <string name="teacher_quiz_ai_errors_btn">نسخ موجه الأخطاء</string>
-    <string name="teacher_quiz_ai_errors_dialog_title">موجه الأخطاء — %1$s</string>
+    <string name="teacher_quiz_ai_errors_section_header">تحليل الأخطاء لكل رائز</string>
+    <string name="teacher_quiz_ai_errors_section_desc">أنشئ مباشرة تقرير PDF مصوراً للأخطاء الشائعة في كل رائز (بدون ذكاء اصطناعي خارجي وبدون استهلاك الحصة).</string>
+    <string name="teacher_quiz_ai_errors_btn">تقرير PDF للأخطاء</string>
+    <string name="teacher_quiz_ai_errors_dialog_title">تحليل الأخطاء — %1$s</string>
     <string name="teacher_quiz_ai_errors_loading">جارٍ تحضير الموجه…</string>
     <string name="teacher_quiz_ai_errors_summary_title">الملخص العام للاختبار</string>
     <string name="teacher_quiz_ai_errors_list_title">الأخطاء الشائعة لدى التلاميذ</string>
@@ -1085,4 +1085,11 @@
     <string name="announcement_published_classes_success">تم نشر الإعلان في %1$d أقسام.</string>
     <string name="announcement_min_one_class_error">اختر قسماً واحداً على الأقل.</string>
     <string name="announcement_deselect_all">إلغاء التحديد</string>
+    <string name="direct_quiz_report_subtitle">يُنشأ مباشرة داخل التطبيق مع رسوم بيانية وتفصيل الأخطاء لكل سؤال وخطة معالجة (بدون ذكاء اصطناعي خارجي وبدون استهلاك الحصة).</string>
+    <string name="direct_report_pill_students">التلاميذ: %1$d</string>
+    <string name="direct_report_pill_avg">المعدل: %1$s</string>
+    <string name="direct_report_pill_err">الأخطاء: %1$s</string>
+    <string name="direct_report_pill_quizzes_errors">أخطاء الروائز: %1$d/%2$d</string>
+    <string name="direct_report_inactive_note">منهم %1$d تلميذ(اً) بدون رائز ضمن فئة «غير متمكن».</string>
+    <string name="direct_report_errors_included_title">الأخطاء المتكررة المدمجة في التقرير</string>
 </resources>

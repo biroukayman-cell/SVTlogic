@@ -758,9 +758,9 @@
     <string name="teacher_answers_empty_detail">No question-by-question breakdown available for this attempt.</string>
 
     <!-- External Class AI Analysis Prompt -->
-    <string name="teacher_ai_analysis_btn">AI Analysis Prompt</string>
-    <string name="teacher_ai_analysis_dialog_title">AI Analysis Prompt — %1$s</string>
-    <string name="teacher_ai_prompt_subtitle">Copy this prompt containing your classes\' results and paste it into an external AI app (ChatGPT, Gemini, Claude…).</string>
+    <string name="teacher_ai_analysis_btn">Full PDF Report</string>
+    <string name="teacher_ai_analysis_dialog_title">Analysis Report — %1$s</string>
+    <string name="teacher_ai_prompt_subtitle">Generated directly in-app with each class analysis and detailed errors for every quiz (no external AI, zero quota used).</string>
     <string name="teacher_ai_prompt_all_classes">All classes (%1$d)</string>
     <string name="teacher_ai_prompt_copy">Copy prompt</string>
     <string name="teacher_ai_prompt_copied">Analysis prompt copied! Paste it into your external AI app.</string>
@@ -779,7 +779,7 @@
     <string name="teacher_ai_analysis_offline_error">Internet connection is required to run AI class analysis.</string>
     <string name="teacher_ai_analysis_error">Failed to generate AI analysis: %1$s</string>
     <string name="teacher_ai_analysis_appcheck_error">App Check / reCAPTCHA verification failed for AI analysis (%1$s). Check your Internet connection and Google Play Services.</string>
-    <string name="teacher_ai_download_pdf">Download PDF</string>
+    <string name="teacher_ai_download_pdf">Generate PDF report</string>
     <string name="teacher_ai_pdf_saved">PDF saved to Downloads: %1$s</string>
     <string name="teacher_ai_pdf_saved_generic">PDF saved successfully.</string>
     <string name="teacher_ai_pdf_error">Failed to export PDF: %1$s</string>
@@ -789,10 +789,10 @@
     <string name="teacher_ai_pdf_prompt_section">Full Analysis Prompt</string>
 
     <!-- Frequent Errors Prompt by Quiz (External AI) -->
-    <string name="teacher_quiz_ai_errors_section_header">Frequent Errors Prompt by Quiz (External AI)</string>
-    <string name="teacher_quiz_ai_errors_section_desc">Copy a detailed student errors prompt for any quiz to analyze it in an external AI app.</string>
-    <string name="teacher_quiz_ai_errors_btn">Copy errors prompt</string>
-    <string name="teacher_quiz_ai_errors_dialog_title">Errors Prompt — %1$s</string>
+    <string name="teacher_quiz_ai_errors_section_header">Quiz Error Analysis</string>
+    <string name="teacher_quiz_ai_errors_section_desc">Generate a visual PDF report of frequent student errors directly for each quiz (no external AI, zero quota used).</string>
+    <string name="teacher_quiz_ai_errors_btn">Errors PDF Report</string>
+    <string name="teacher_quiz_ai_errors_dialog_title">Errors Analysis — %1$s</string>
     <string name="teacher_quiz_ai_errors_loading">Preparing prompt…</string>
     <string name="teacher_quiz_ai_errors_summary_title">Overall Quiz Synthesis</string>
     <string name="teacher_quiz_ai_errors_list_title">Frequent Student Errors</string>
@@ -1085,4 +1085,11 @@
     <string name="announcement_published_classes_success">Announcement published to %1$d class(es).</string>
     <string name="announcement_min_one_class_error">Select at least one class.</string>
     <string name="announcement_deselect_all">Clear</string>
+    <string name="direct_quiz_report_subtitle">Generated directly in-app with charts, question-by-question errors, and remediation tips (no external AI, zero quota used).</string>
+    <string name="direct_report_pill_students">Students: %1$d</string>
+    <string name="direct_report_pill_avg">Avg: %1$s</string>
+    <string name="direct_report_pill_err">Errors: %1$s</string>
+    <string name="direct_report_pill_quizzes_errors">Quiz errors: %1$d/%2$d</string>
+    <string name="direct_report_inactive_note">Includes %1$d student(s) with no quiz in "Not mastered".</string>
+    <string name="direct_report_errors_included_title">Frequent errors included in this PDF</string>
 </resources>
