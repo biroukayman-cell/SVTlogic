@@ -48,6 +48,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.core.DiagramExerciseLogic
 import com.example.core.QuestionAnswerFilter
 import com.example.core.TeacherAnalyticsLogic
 import com.example.data.model.QuestionAnswerRecord
@@ -157,8 +158,14 @@ fun StudentQuizAnswersReviewDialog(
     val filteredAnswers = remember(allScopedAnswers, activeFilter) {
         when (activeFilter) {
             QuestionAnswerFilter.ALL -> allScopedAnswers
-            QuestionAnswerFilter.CORRECT -> allScopedAnswers.filter { it.record.isCorrect }
-            QuestionAnswerFilter.INCORRECT -> allScopedAnswers.filter { !it.record.isCorrect }
+            QuestionAnswerFilter.CORRECT -> allScopedAnswers.filter { item ->
+                val q = item.quiz?.questions?.getOrNull(item.record.questionIndex)
+                DiagramExerciseLogic.isAnswerRecordCorrect(q, item.record)
+            }
+            QuestionAnswerFilter.INCORRECT -> allScopedAnswers.filter { item ->
+                val q = item.quiz?.questions?.getOrNull(item.record.questionIndex)
+                !DiagramExerciseLogic.isAnswerRecordCorrect(q, item.record)
+            }
         }
     }
 
@@ -327,7 +334,8 @@ fun StudentQuizAnswersReviewDialog(
                         filteredAnswers.forEach { item ->
                             val rec = item.record
                             val q = item.quiz?.questions?.getOrNull(rec.questionIndex)
-                            val accent = if (rec.isCorrect) SvtSuccess else SvtCoralError
+                            val isAnswerCorrect = DiagramExerciseLogic.isAnswerRecordCorrect(q, rec)
+                            val accent = if (isAnswerCorrect) SvtSuccess else SvtCoralError
                             Card(
                                 colors = CardDefaults.cardColors(
                                     containerColor = accent.copy(alpha = 0.09f)
@@ -377,7 +385,7 @@ fun StudentQuizAnswersReviewDialog(
                                             ) {
                                                 Text(
                                                     text = stringResource(
-                                                        id = if (rec.isCorrect) R.string.teacher_answers_status_correct
+                                                        id = if (isAnswerCorrect) R.string.teacher_answers_status_correct
                                                         else R.string.teacher_answers_status_incorrect
                                                     ),
                                                     style = MaterialTheme.typography.labelSmall,
@@ -442,7 +450,7 @@ fun StudentQuizAnswersReviewDialog(
                                                 color = accent,
                                                 fontWeight = FontWeight.Medium
                                             )
-                                            if (!rec.isCorrect) {
+                                            if (!isAnswerCorrect) {
                                                 val correctText = q.options.getOrNull(q.correctIndex) ?: "-"
                                                 Text(
                                                     text = stringResource(

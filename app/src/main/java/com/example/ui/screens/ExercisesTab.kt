@@ -91,8 +91,10 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import org.json.JSONObject
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -758,8 +760,43 @@ private fun TimedQuizPlayerDialog(
     var currentIndex by rememberSaveable(quiz.id) { mutableIntStateOf(0) }
     var selectedArray by rememberSaveable(quiz.id) { mutableStateOf(IntArray(questions.size) { -1 }) }
     var perQuestionArray by rememberSaveable(quiz.id) { mutableStateOf(LongArray(questions.size) { 0L }) }
-    var diagramAnswersMap by remember(quiz.id) {
-        mutableStateOf<Map<Int, Map<String, String>>>(emptyMap())
+    val diagramAnswersSaver = remember {
+        Saver<Map<Int, Map<String, String>>, String>(
+            save = { map ->
+                JSONObject().apply {
+                    map.forEach { (qIdx, zoneMap) ->
+                        val inner = JSONObject()
+                        zoneMap.forEach { (zId, lbl) -> inner.put(zId, lbl) }
+                        put(qIdx.toString(), inner)
+                    }
+                }.toString()
+            },
+            restore = { raw ->
+                runCatching {
+                    val root = JSONObject(raw)
+                    buildMap<Int, Map<String, String>> {
+                        val keys = root.keys()
+                        while (keys.hasNext()) {
+                            val k = keys.next()
+                            val idx = k.toIntOrNull() ?: continue
+                            val inner = root.optJSONObject(k) ?: continue
+                            val zoneMap = buildMap<String, String> {
+                                val zKeys = inner.keys()
+                                while (zKeys.hasNext()) {
+                                    val zk = zKeys.next()
+                                    val zv = inner.optString(zk, "")
+                                    if (zk.isNotBlank() && zv.isNotBlank()) put(zk, zv)
+                                }
+                            }
+                            if (zoneMap.isNotEmpty()) put(idx, zoneMap)
+                        }
+                    }
+                }.getOrDefault(emptyMap())
+            }
+        )
+    }
+    var diagramAnswersMap by rememberSaveable(quiz.id, stateSaver = diagramAnswersSaver) {
+        mutableStateOf(emptyMap())
     }
     var totalSeconds by rememberSaveable(quiz.id) { mutableLongStateOf(0L) }
     var questionElapsedMillis by remember(quiz.id, currentIndex) {
@@ -922,9 +959,12 @@ private fun TimedQuizPlayerDialog(
                                 isGuestMode = isGuestMode,
                                 onGuestBlocked = onGuestBlocked,
                                 onAssignPlacement = { zoneId, label ->
-                                    val updated = diagramAnswersMap[animatedIdx].orEmpty().toMutableMap()
-                                    if (label.isNullOrBlank()) updated.remove(zoneId)
-                                    else updated[zoneId] = label
+                                    val updated = DiagramExerciseLogic.assignLabelWithMove(
+                                        zones = displayQ.diagramZones,
+                                        currentPlacements = diagramAnswersMap[animatedIdx].orEmpty(),
+                                        targetZoneId = zoneId,
+                                        label = label
+                                    )
                                     diagramAnswersMap = diagramAnswersMap + (animatedIdx to updated)
                                 }
                             )
@@ -1055,7 +1095,15 @@ private fun QuizResultDetailDialog(
     isPendingSync: Boolean,
     onDismiss: () -> Unit
 ) {
-    val pct = if (attempt.maxScore > 0.0) ((attempt.score / attempt.maxScore) * 100.0).toInt() else 0
+    val (effectiveScore, effectiveMaxScore) = remember(quiz, attempt) {
+        DiagramExerciseLogic.resolveEffectiveScore(
+            questions = quiz?.questions,
+            answers = attempt.answers,
+            fallbackScore = attempt.score,
+            fallbackMaxScore = attempt.maxScore
+        )
+    }
+    val pct = if (effectiveMaxScore > 0.0) ((effectiveScore / effectiveMaxScore) * 100.0).toInt() else 0
     AlertDialog(
         onDismissRequest = onDismiss,
         title = {
@@ -1063,7 +1111,7 @@ private fun QuizResultDetailDialog(
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(stringResource(id = R.string.quiz_result_title))
                 Text(
-                    text = stringResource(id = R.string.quiz_result_score, attempt.score, attempt.maxScore, pct),
+                    text = stringResource(id = R.string.quiz_result_score, effectiveScore, effectiveMaxScore, pct),
                     style = MaterialTheme.typography.titleMedium,
                     color = if (pct >= 50) SvtSuccess else SvtCoralError
                 )
@@ -1096,9 +1144,10 @@ private fun QuizResultDetailDialog(
             ) {
                 attempt.answers.forEach { rec ->
                     val q = quiz?.questions?.getOrNull(rec.questionIndex)
+                    val isAnswerCorrect = DiagramExerciseLogic.isAnswerRecordCorrect(q, rec)
                     Card(
                         colors = CardDefaults.cardColors(
-                            containerColor = if (rec.isCorrect) SvtSuccess.copy(alpha = 0.1f)
+                            containerColor = if (isAnswerCorrect) SvtSuccess.copy(alpha = 0.1f)
                             else SvtCoralError.copy(alpha = 0.1f)
                         )
                     ) {
@@ -1115,7 +1164,7 @@ private fun QuizResultDetailDialog(
                                 Text(
                                     text = "Q${rec.questionIndex + 1}",
                                     style = MaterialTheme.typography.labelLarge,
-                                    color = if (rec.isCorrect) SvtSuccess else SvtCoralError
+                                    color = if (isAnswerCorrect) SvtSuccess else SvtCoralError
                                 )
                                 Text(
                                     text = stringResource(id = R.string.quiz_time_spent, rec.timeSpentSeconds),
@@ -1141,7 +1190,7 @@ private fun QuizResultDetailDialog(
                                     val chosen = q.options.getOrNull(rec.selectedIndex) ?: "-"
                                     val correct = q.options.getOrNull(q.correctIndex) ?: "-"
                                     Text("→ $chosen", style = MaterialTheme.typography.bodySmall)
-                                    if (!rec.isCorrect) {
+                                    if (!isAnswerCorrect) {
                                         Text("✓ $correct", style = MaterialTheme.typography.bodySmall, color = SvtSuccess)
                                     }
                                 }
@@ -1175,8 +1224,13 @@ private fun TeacherQuizStatsDialog(
 ) {
     var selectedAttemptForReview by remember { mutableStateOf<QuizAttempt?>(null) }
 
-    val avgPct = if (attempts.isEmpty()) 0 else {
-        attempts.map { if (it.maxScore > 0) (it.score / it.maxScore) * 100.0 else 0.0 }.average().toInt()
+    val avgPct = remember(attempts, quiz) {
+        if (attempts.isEmpty()) 0 else {
+            attempts.map { att ->
+                val (s, m) = DiagramExerciseLogic.resolveEffectiveScore(quiz.questions, att.answers, att.score, att.maxScore)
+                if (m > 0.0) (s / m) * 100.0 else 0.0
+            }.average().toInt()
+        }
     }
     val avgTime = if (attempts.isEmpty()) 0 else attempts.map { it.totalDurationSeconds }.average().toInt()
     val questionTotals = remember(attempts, quiz) {
@@ -1269,7 +1323,13 @@ private fun TeacherQuizStatsDialog(
                         style = MaterialTheme.typography.titleSmall
                     )
                     attempts.forEach { att ->
-                        val pct = if (att.maxScore > 0) ((att.score / att.maxScore) * 100).toInt() else 0
+                        val (attScore, attMax) = DiagramExerciseLogic.resolveEffectiveScore(
+                            quiz.questions,
+                            att.answers,
+                            att.score,
+                            att.maxScore
+                        )
+                        val pct = if (attMax > 0.0) ((attScore / attMax) * 100.0).toInt() else 0
                         val (qOk, qKo) = TeacherAnalyticsLogic.extractAttemptQuestionCounts(att, quiz)
                         val officialName = TeacherAnalyticsLogic.resolveOfficialStudentName(
                             studentId = att.studentId,
@@ -1302,7 +1362,7 @@ private fun TeacherQuizStatsDialog(
                                     )
                                     Spacer(Modifier.width(8.dp))
                                     Text(
-                                        text = "${att.score}/${att.maxScore} ($pct%) • ${att.totalDurationSeconds}s",
+                                        text = "${attScore}/${attMax} ($pct%) • ${att.totalDurationSeconds}s",
                                         style = MaterialTheme.typography.labelMedium
                                     )
                                 }

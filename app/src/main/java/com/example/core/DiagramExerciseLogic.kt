@@ -3,6 +3,8 @@ package com.example.core
 import com.example.data.model.DiagramTargetZone
 import com.example.data.model.QuestionAnswerRecord
 import com.example.data.model.QuizQuestion
+import java.text.Normalizer
+import java.util.Locale
 import kotlin.math.hypot
 
 data class DiagramZoneEvaluation(
@@ -37,9 +39,34 @@ object DiagramExerciseLogic {
     const val MAX_LABEL_LENGTH = 80
     const val DEFAULT_SNAP_RADIUS = 0.14f
 
+    private val MULTI_SPACE_REGEX = Regex("\\s+")
+    private val ARABIC_TASHKEEL_REGEX = Regex("[\\u064B-\\u065F\\u0670\\u0640]")
+    private val INVISIBLE_FORMAT_REGEX = Regex("[\\u200B-\\u200F\\u202A-\\u202E\\u2060-\\u2069\\uFEFF]")
+
     fun clampCoord(value: Float): Float {
         if (!value.isFinite()) return 0.5f
         return value.coerceIn(MIN_NORM_COORD, MAX_NORM_COORD)
+    }
+
+    fun normalizeLabel(raw: String): String {
+        if (raw.isEmpty()) return ""
+        val nfc = Normalizer.normalize(raw, Normalizer.Form.NFC)
+        val cleaned = nfc
+            .replace(INVISIBLE_FORMAT_REGEX, "")
+            .replace('\u00A0', ' ')
+            .replace('\u202F', ' ')
+            .replace('\u2007', ' ')
+            .replace('\u2019', '\'')
+            .replace('\u2018', '\'')
+            .replace('\u02BC', '\'')
+            .replace(ARABIC_TASHKEEL_REGEX, "")
+            .replace('أ', 'ا')
+            .replace('إ', 'ا')
+            .replace('آ', 'ا')
+            .replace('ٱ', 'ا')
+            .replace(MULTI_SPACE_REGEX, " ")
+            .trim()
+        return cleaned.lowercase(Locale.ROOT)
     }
 
     fun sanitizeZones(
@@ -97,10 +124,36 @@ object DiagramExerciseLogic {
     }
 
     fun labelsMatch(expected: String, placed: String?): Boolean {
-        val cleanExpected = expected.trim()
-        val cleanPlaced = placed?.trim().orEmpty()
+        val cleanExpected = normalizeLabel(expected)
+        val cleanPlaced = normalizeLabel(placed.orEmpty())
         if (cleanExpected.isEmpty() || cleanPlaced.isEmpty()) return false
-        return cleanExpected.equals(cleanPlaced, ignoreCase = true)
+        return cleanExpected == cleanPlaced
+    }
+
+    private fun resolvePlacedLabel(
+        zones: List<DiagramTargetZone>,
+        zoneIndex: Int,
+        zoneId: String,
+        placements: Map<String, String>
+    ): String {
+        if (placements.isEmpty()) return ""
+        val exact = placements[zoneId]?.trim()
+        if (!exact.isNullOrEmpty()) return exact
+
+        val trimmedId = zoneId.trim()
+        val caseInsensitive = placements.entries.firstOrNull { (k, v) ->
+            k.trim().equals(trimmedId, ignoreCase = true) && v.isNotBlank()
+        }?.value?.trim()
+        if (!caseInsensitive.isNullOrEmpty()) return caseInsensitive
+
+        // Legacy fallback ONLY if placements uses numeric index keys and zero real zone IDs match
+        val hasAnyRealZoneId = zones.any { z ->
+            placements.keys.any { k -> k.trim().equals(z.id.trim(), ignoreCase = true) }
+        }
+        if (!hasAnyRealZoneId) {
+            return placements[zoneIndex.toString()]?.trim().orEmpty()
+        }
+        return ""
     }
 
     fun evaluateDiagramQuestion(
@@ -116,8 +169,8 @@ object DiagramExerciseLogic {
                 zoneResults = emptyList()
             )
         }
-        val zoneResults = zones.map { zone ->
-            val placed = placements[zone.id]?.trim().orEmpty()
+        val zoneResults = zones.mapIndexed { idx, zone ->
+            val placed = resolvePlacedLabel(zones, idx, zone.id, placements)
             val ok = labelsMatch(zone.label, placed)
             DiagramZoneEvaluation(
                 zone = zone,
@@ -134,15 +187,84 @@ object DiagramExerciseLogic {
         )
     }
 
+    fun isAnswerRecordCorrect(
+        question: QuizQuestion?,
+        record: QuestionAnswerRecord
+    ): Boolean {
+        return if (question != null && question.isDiagramQuestion) {
+            evaluateDiagramQuestion(question, record.zonePlacements).isFullyCorrect
+        } else {
+            record.isCorrect
+        }
+    }
+
+    /**
+     * Recomputes an attempt's score/maxScore live when the quiz includes diagram questions,
+     * ensuring older stored attempts evaluated under stricter rules display the corrected score.
+     */
+    fun resolveEffectiveScore(
+        questions: List<QuizQuestion>?,
+        answers: List<QuestionAnswerRecord>,
+        fallbackScore: Double,
+        fallbackMaxScore: Double
+    ): Pair<Double, Double> {
+        if (questions.isNullOrEmpty() || answers.isEmpty() || questions.none { it.isDiagramQuestion }) {
+            return fallbackScore to fallbackMaxScore
+        }
+        var totalScore = 0.0
+        var totalMaxScore = 0.0
+        answers.forEach { rec ->
+            val q = questions.getOrNull(rec.questionIndex)
+            if (q != null && q.isDiagramQuestion) {
+                val eval = evaluateDiagramQuestion(q, rec.zonePlacements)
+                totalScore += eval.correctCount.toDouble()
+                totalMaxScore += eval.totalCount.coerceAtLeast(1).toDouble()
+            } else {
+                if (rec.isCorrect) totalScore += 1.0
+                totalMaxScore += 1.0
+            }
+        }
+        val safeMax = totalMaxScore.coerceIn(1.0, 1000.0)
+        val safeScore = totalScore.coerceIn(0.0, safeMax)
+        return safeScore to safeMax
+    }
+
+    fun assignLabelWithMove(
+        zones: List<DiagramTargetZone>,
+        currentPlacements: Map<String, String>,
+        targetZoneId: String,
+        label: String?
+    ): Map<String, String> {
+        val updated = currentPlacements.toMutableMap()
+        if (label.isNullOrBlank()) {
+            updated.remove(targetZoneId)
+            return updated
+        }
+        val targetNorm = normalizeLabel(label)
+        val allowedCopies = zones.count { normalizeLabel(it.label) == targetNorm }.coerceAtLeast(1)
+        val existingOtherZoneIds = zones
+            .map { it.id }
+            .filter { zId ->
+                zId != targetZoneId && labelsMatch(updated[zId].orEmpty(), label)
+            }
+        val currentTargetAlreadyMatches = labelsMatch(updated[targetZoneId].orEmpty(), label)
+        if (!currentTargetAlreadyMatches && existingOtherZoneIds.size >= allowedCopies) {
+            val toFree = existingOtherZoneIds.size - allowedCopies + 1
+            existingOtherZoneIds.take(toFree).forEach { updated.remove(it) }
+        }
+        updated[targetZoneId] = label.trim().take(MAX_LABEL_LENGTH)
+        return updated
+    }
+
     fun isQuestionCompleteForNavigation(
         question: QuizQuestion,
         selectedOptionIndex: Int,
         diagramPlacements: Map<String, String>
     ): Boolean {
         return if (question.isDiagramQuestion) {
-            question.diagramZones.all { zone ->
-                !diagramPlacements[zone.id].isNullOrBlank()
-            }
+            question.diagramZones.mapIndexed { idx, zone ->
+                resolvePlacedLabel(question.diagramZones, idx, zone.id, diagramPlacements).isNotBlank()
+            }.all { it }
         } else {
             selectedOptionIndex != -1
         }
@@ -152,7 +274,7 @@ object DiagramExerciseLogic {
         zones: List<DiagramTargetZone>,
         seed: String
     ): List<String> {
-        val labels = zones.map { it.label.trim() }.filter { it.isNotEmpty() }.distinct()
+        val labels = zones.map { it.label.trim() }.filter { it.isNotEmpty() }
         if (labels.size <= 1) return labels
         val rnd = java.util.Random(seed.hashCode().toLong())
         return labels.shuffled(rnd)
@@ -192,8 +314,8 @@ object DiagramExerciseLogic {
             if (q.isDiagramQuestion) {
                 val rawPlacements = diagramAnswers[index].orEmpty()
                 val sanitizedPlacements = buildMap {
-                    for (zone in q.diagramZones) {
-                        val placed = rawPlacements[zone.id]?.trim().orEmpty()
+                    q.diagramZones.forEachIndexed { zIdx, zone ->
+                        val placed = resolvePlacedLabel(q.diagramZones, zIdx, zone.id, rawPlacements)
                         if (placed.isNotEmpty()) {
                             put(zone.id, placed.take(MAX_LABEL_LENGTH))
                         }

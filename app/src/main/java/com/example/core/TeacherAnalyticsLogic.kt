@@ -267,8 +267,11 @@ object TeacherAnalyticsLogic {
         quiz: Quiz? = null
     ): Pair<Int, Int> {
         if (attempt.answers.isNotEmpty()) {
-            val succeeded = attempt.answers.count { it.isCorrect }
-            val failed = attempt.answers.count { !it.isCorrect }
+            val succeeded = attempt.answers.count { rec ->
+                val q = quiz?.questions?.getOrNull(rec.questionIndex)
+                DiagramExerciseLogic.isAnswerRecordCorrect(q, rec)
+            }
+            val failed = attempt.answers.size - succeeded
             return succeeded to failed
         }
         val totalQuestions = quiz?.questions?.size?.takeIf { it > 0 }
@@ -646,7 +649,7 @@ object TeacherAnalyticsLogic {
                     att.answers.firstOrNull { it.questionIndex == qIdx }
                 }
                 if (records.isNotEmpty()) {
-                    val ok = records.count { it.isCorrect }
+                    val ok = records.count { DiagramExerciseLogic.isAnswerRecordCorrect(question, it) }
                     val ko = records.size - ok
                     val rate = ((ok.toDouble() / records.size.toDouble()) * 100.0).roundToInt().coerceIn(0, 100)
                     allQuestionMetrics.add(
@@ -844,7 +847,7 @@ object TeacherAnalyticsLogic {
                 att.answers.firstOrNull { it.questionIndex == qIdx }
             }
             val totalResponses = records.size
-            val correctCount = records.count { it.isCorrect }
+            val correctCount = records.count { DiagramExerciseLogic.isAnswerRecordCorrect(question, it) }
             val incorrectCount = totalResponses - correctCount
             val errorRatePct = if (totalResponses > 0) {
                 ((incorrectCount.toDouble() / totalResponses.toDouble()) * 100.0)
@@ -855,7 +858,7 @@ object TeacherAnalyticsLogic {
             }
             val wrongOptions = if (question.isDiagramQuestion) {
                 records
-                    .filter { !it.isCorrect }
+                    .filter { !DiagramExerciseLogic.isAnswerRecordCorrect(question, it) }
                     .flatMap { rec ->
                         val eval = DiagramExerciseLogic.evaluateDiagramQuestion(question, rec.zonePlacements)
                         eval.zoneResults.filter { !it.isCorrect }.map { zr ->

@@ -985,7 +985,7 @@ object QcmVsExamAnalysisLogic {
         return quiz.questions.mapIndexedNotNull { idx, q ->
             val records = latestAttempts.mapNotNull { att -> att.answers.find { it.questionIndex == idx } }
             if (records.isEmpty()) return@mapIndexedNotNull null
-            val wrongCount = records.count { !it.isCorrect }
+            val wrongCount = records.count { !DiagramExerciseLogic.isAnswerRecordCorrect(q, it) }
             val errRate = percentOf(wrongCount, records.size)
             if (errRate < 25.0) return@mapIndexedNotNull null
             MissedQuestionNote(

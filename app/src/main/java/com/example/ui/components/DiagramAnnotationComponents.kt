@@ -19,8 +19,8 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.absoluteOffset
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
@@ -44,6 +44,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -67,7 +68,9 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -146,52 +149,56 @@ fun DiagramAspectImageSurface(
                     shape = RoundedCornerShape(12.dp)
                 )
         ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .clip(RoundedCornerShape(12.dp))
-                    .onSizeChanged {
-                        boxSize = it
-                        onImageSizeChanged(it)
-                    }
-                    .onGloballyPositioned { coords ->
-                        onBoundsInRootChanged(coords.boundsInRoot())
-                    }
-            ) {
-                when {
-                    isDataUri && decodedBitmap != null -> {
-                        Image(
-                            bitmap = decodedBitmap!!.asImageBitmap(),
-                            contentDescription = contentDescription,
-                            contentScale = ContentScale.FillBounds,
-                            modifier = Modifier.fillMaxSize()
-                        )
-                    }
-                    AvatarStorageHelper.isRemoteHttpUrl(imageUrl) -> {
-                        val context = LocalContext.current
-                        val request = remember(imageUrl, context) {
-                            ImageRequest.Builder(context)
-                                .data(imageUrl)
-                                .diskCachePolicy(CachePolicy.ENABLED)
-                                .memoryCachePolicy(CachePolicy.ENABLED)
-                                .build()
+            // Always lock image & overlay pins to physical LTR coordinates so AR (RTL) never mirrors zone.x
+            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                Box(
+                    contentAlignment = Alignment.TopStart,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .clip(RoundedCornerShape(12.dp))
+                        .onSizeChanged {
+                            boxSize = it
+                            onImageSizeChanged(it)
                         }
-                        AsyncImage(
-                            model = request,
-                            contentDescription = contentDescription,
-                            contentScale = ContentScale.FillBounds,
-                            onSuccess = { state ->
-                                val s = state.painter.intrinsicSize
-                                if (s.width > 0f && s.height > 0f) {
-                                    remoteAspectRatio = (s.width / s.height).coerceIn(0.45f, 2.5f)
-                                }
-                            },
-                            modifier = Modifier.fillMaxSize()
-                        )
+                        .onGloballyPositioned { coords ->
+                            onBoundsInRootChanged(coords.boundsInRoot())
+                        }
+                ) {
+                    when {
+                        isDataUri && decodedBitmap != null -> {
+                            Image(
+                                bitmap = decodedBitmap!!.asImageBitmap(),
+                                contentDescription = contentDescription,
+                                contentScale = ContentScale.FillBounds,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
+                        AvatarStorageHelper.isRemoteHttpUrl(imageUrl) -> {
+                            val context = LocalContext.current
+                            val request = remember(imageUrl, context) {
+                                ImageRequest.Builder(context)
+                                    .data(imageUrl)
+                                    .diskCachePolicy(CachePolicy.ENABLED)
+                                    .memoryCachePolicy(CachePolicy.ENABLED)
+                                    .build()
+                            }
+                            AsyncImage(
+                                model = request,
+                                contentDescription = contentDescription,
+                                contentScale = ContentScale.FillBounds,
+                                onSuccess = { state ->
+                                    val s = state.painter.intrinsicSize
+                                    if (s.width > 0f && s.height > 0f) {
+                                        remoteAspectRatio = (s.width / s.height).coerceIn(0.45f, 2.5f)
+                                    }
+                                },
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
                     }
-                }
-                if (boxSize.width > 0 && boxSize.height > 0) {
-                    overlayContent(boxSize)
+                    if (boxSize.width > 0 && boxSize.height > 0) {
+                        overlayContent(boxSize)
+                    }
                 }
             }
         }
@@ -223,6 +230,10 @@ fun DiagramZoneEditorCanvas(
         var imageBoxSize by remember { mutableStateOf(IntSize.Zero) }
         val latestZones by rememberUpdatedState(zones)
 
+        val latestOnAddZoneAt by rememberUpdatedState(onAddZoneAt)
+        val latestOnSelectZone by rememberUpdatedState(onSelectZone)
+        val latestOnMoveZone by rememberUpdatedState(onMoveZone)
+
         DiagramAspectImageSurface(
             imageUrl = imageUrl,
             contentDescription = stringResource(id = R.string.diagram_chart_desc),
@@ -230,17 +241,19 @@ fun DiagramZoneEditorCanvas(
             onImageSizeChanged = { imageBoxSize = it },
             modifier = Modifier.testTag("diagram_editor_canvas")
         ) { boxSize ->
+            val latestBoxSize by rememberUpdatedState(boxSize)
             Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .pointerInput(zones.size < DiagramExerciseLogic.MAX_ZONES_PER_DIAGRAM) {
                         detectTapGestures { tapOffset ->
-                            if (boxSize.width > 0 && boxSize.height > 0 &&
+                            val sz = latestBoxSize
+                            if (sz.width > 0 && sz.height > 0 &&
                                 latestZones.size < DiagramExerciseLogic.MAX_ZONES_PER_DIAGRAM
                             ) {
-                                val nx = DiagramExerciseLogic.clampCoord(tapOffset.x / boxSize.width.toFloat())
-                                val ny = DiagramExerciseLogic.clampCoord(tapOffset.y / boxSize.height.toFloat())
-                                onAddZoneAt(nx, ny)
+                                val nx = DiagramExerciseLogic.clampCoord(tapOffset.x / sz.width.toFloat())
+                                val ny = DiagramExerciseLogic.clampCoord(tapOffset.y / sz.height.toFloat())
+                                latestOnAddZoneAt(nx, ny)
                             }
                         }
                     }
@@ -251,23 +264,26 @@ fun DiagramZoneEditorCanvas(
                 val isSelected = zone.id == selectedZoneId
                 val pinSizePx = with(LocalDensity.current) { 48.dp.toPx() }
                 val offsetX = (zone.x * boxSize.width - pinSizePx / 2f).roundToInt()
+                    .coerceIn(0, (boxSize.width - pinSizePx.roundToInt()).coerceAtLeast(0))
                 val offsetY = (zone.y * boxSize.height - pinSizePx / 2f).roundToInt()
+                    .coerceIn(0, (boxSize.height - pinSizePx.roundToInt()).coerceAtLeast(0))
 
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
-                        .offset { IntOffset(offsetX, offsetY) }
+                        .absoluteOffset { IntOffset(offsetX, offsetY) }
                         .size(48.dp)
                         .zIndex(if (isSelected) 2f else 1f)
                         .pointerInput(zone.id) {
                             detectDragGestures(
-                                onDragStart = { onSelectZone(currentZone.id) }
+                                onDragStart = { latestOnSelectZone(currentZone.id) }
                             ) { change, dragAmount ->
                                 change.consume()
-                                if (imageBoxSize.width > 0 && imageBoxSize.height > 0) {
-                                    val dx = dragAmount.x / imageBoxSize.width.toFloat()
-                                    val dy = dragAmount.y / imageBoxSize.height.toFloat()
-                                    onMoveZone(
+                                val sz = if (imageBoxSize.width > 0 && imageBoxSize.height > 0) imageBoxSize else latestBoxSize
+                                if (sz.width > 0 && sz.height > 0) {
+                                    val dx = dragAmount.x / sz.width.toFloat()
+                                    val dy = dragAmount.y / sz.height.toFloat()
+                                    latestOnMoveZone(
                                         currentZone.id,
                                         DiagramExerciseLogic.clampCoord(currentZone.x + dx),
                                         DiagramExerciseLogic.clampCoord(currentZone.y + dy)
@@ -275,7 +291,7 @@ fun DiagramZoneEditorCanvas(
                                 }
                             }
                         }
-                        .clickable { onSelectZone(zone.id) }
+                        .clickable { latestOnSelectZone(zone.id) }
                         .testTag("diagram_editor_pin_$idx")
                         .semantics {
                             contentDescription = "Zone ${idx + 1}: ${zone.label}"
@@ -388,6 +404,7 @@ fun InteractiveDiagramQuestionPlayer(
     onAssignPlacement: (zoneId: String, label: String?) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val parentLayoutDirection = LocalLayoutDirection.current
     val zones = question.diagramZones
     val shuffledLabels = remember(quizId, questionIndex, zones) {
         DiagramExerciseLogic.buildShuffledLabelBank(zones, "${quizId}_$questionIndex")
@@ -400,6 +417,13 @@ fun InteractiveDiagramQuestionPlayer(
     var draggingLabel by remember { mutableStateOf<String?>(null) }
     var dragPointerInRoot by remember { mutableStateOf(Offset.Zero) }
     var hoveredZoneId by remember { mutableStateOf<String?>(null) }
+    var floatingChipSize by remember { mutableStateOf(IntSize.Zero) }
+    var pinSizes by remember(quizId, questionIndex) { mutableStateOf<Map<String, IntSize>>(emptyMap()) }
+
+    val latestZones by rememberUpdatedState(zones)
+    val latestOnAssignPlacement by rememberUpdatedState(onAssignPlacement)
+    val latestOnGuestBlocked by rememberUpdatedState(onGuestBlocked)
+    val latestIsGuestMode by rememberUpdatedState(isGuestMode)
 
     fun updateHoveredZone(pointerRoot: Offset) {
         val rect = imageBoundsInRoot
@@ -411,7 +435,7 @@ fun InteractiveDiagramQuestionPlayer(
         val normY = (pointerRoot.y - rect.top) / rect.height
         hoveredZoneId = if (normX in -0.08f..1.08f && normY in -0.08f..1.08f) {
             DiagramExerciseLogic.findNearestZone(
-                zones = zones,
+                zones = latestZones,
                 normX = normX.coerceIn(0f, 1f),
                 normY = normY.coerceIn(0f, 1f)
             )?.id
@@ -491,32 +515,40 @@ fun InteractiveDiagramQuestionPlayer(
                     )
                     val anchorPxX = zone.x * boxSize.width
                     val anchorPxY = zone.y * boxSize.height
-                    val minPinPx = with(density) { 48.dp.toPx() }
-                    val offsetX = (anchorPxX - minPinPx / 2f).roundToInt()
-                        .coerceIn(0, (boxSize.width - minPinPx.roundToInt()).coerceAtLeast(0))
-                    val offsetY = (anchorPxY - minPinPx / 2f).roundToInt()
-                        .coerceIn(0, (boxSize.height - minPinPx.roundToInt()).coerceAtLeast(0))
+                    val minPinPx = with(density) { 48.dp.toPx() }.roundToInt()
+                    val measured = pinSizes[zone.id]
+                    val pinW = (measured?.width ?: minPinPx).coerceAtLeast(minPinPx)
+                    val pinH = (measured?.height ?: minPinPx).coerceAtLeast(minPinPx)
+                    val offsetX = (anchorPxX - pinW / 2f).roundToInt()
+                        .coerceIn(0, (boxSize.width - pinW).coerceAtLeast(0))
+                    val offsetY = (anchorPxY - pinH / 2f).roundToInt()
+                        .coerceIn(0, (boxSize.height - pinH).coerceAtLeast(0))
 
                     Box(
                         contentAlignment = Alignment.Center,
                         modifier = Modifier
-                            .offset { IntOffset(offsetX, offsetY) }
+                            .absoluteOffset { IntOffset(offsetX, offsetY) }
                             .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                            .onSizeChanged { sz ->
+                                if (pinSizes[zone.id] != sz) {
+                                    pinSizes = pinSizes + (zone.id to sz)
+                                }
+                            }
                             .zIndex(if (isTargeted) 3f else if (isFilled) 2f else 1f)
                             .scale(pinScale)
                             .clickable {
-                                if (isGuestMode) {
-                                    onGuestBlocked()
+                                if (latestIsGuestMode) {
+                                    latestOnGuestBlocked()
                                 } else {
                                     val activeLbl = selectedLabel
                                     when {
                                         activeLbl != null -> {
-                                            onAssignPlacement(zone.id, activeLbl)
+                                            latestOnAssignPlacement(zone.id, activeLbl)
                                             selectedLabel = null
                                             selectedZoneId = null
                                         }
                                         isFilled -> {
-                                            onAssignPlacement(zone.id, null)
+                                            latestOnAssignPlacement(zone.id, null)
                                             selectedZoneId = null
                                         }
                                         selectedZoneId == zone.id -> {
@@ -538,38 +570,40 @@ fun InteractiveDiagramQuestionPlayer(
                             }
                     ) {
                         if (isFilled) {
-                            Surface(
-                                shape = RoundedCornerShape(14.dp),
-                                color = MaterialTheme.colorScheme.primary,
-                                shadowElevation = 4.dp,
-                                modifier = Modifier
-                                    .widthIn(max = 128.dp)
-                                    .border(
-                                        width = if (isTargeted) 2.dp else 1.dp,
-                                        color = Color.White,
-                                        shape = RoundedCornerShape(14.dp)
-                                    )
-                            ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(3.dp),
-                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp)
+                            CompositionLocalProvider(LocalLayoutDirection provides parentLayoutDirection) {
+                                Surface(
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = MaterialTheme.colorScheme.primary,
+                                    shadowElevation = 4.dp,
+                                    modifier = Modifier
+                                        .widthIn(max = 128.dp)
+                                        .border(
+                                            width = if (isTargeted) 2.dp else 1.dp,
+                                            color = Color.White,
+                                            shape = RoundedCornerShape(14.dp)
+                                        )
                                 ) {
-                                    Text(
-                                        text = "${idx + 1}. $placed",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        fontWeight = FontWeight.Bold,
-                                        color = MaterialTheme.colorScheme.onPrimary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f, fill = false)
-                                    )
-                                    Icon(
-                                        imageVector = Icons.Filled.Close,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.onPrimary,
-                                        modifier = Modifier.size(12.dp)
-                                    )
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp)
+                                    ) {
+                                        Text(
+                                            text = "${idx + 1}. $placed",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.Bold,
+                                            color = MaterialTheme.colorScheme.onPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f, fill = false)
+                                        )
+                                        Icon(
+                                            imageVector = Icons.Filled.Close,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.onPrimary,
+                                            modifier = Modifier.size(12.dp)
+                                        )
+                                    }
                                 }
                             }
                         } else {
@@ -609,6 +643,14 @@ fun InteractiveDiagramQuestionPlayer(
                 fontWeight = FontWeight.SemiBold
             )
 
+            val placedCountsByNorm = remember(placements) {
+                placements.values
+                    .map { DiagramExerciseLogic.normalizeLabel(it) }
+                    .filter { it.isNotEmpty() }
+                    .groupingBy { it }
+                    .eachCount()
+            }
+            val seenChipCounts = mutableMapOf<String, Int>()
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -616,7 +658,10 @@ fun InteractiveDiagramQuestionPlayer(
             ) {
                 shuffledLabels.forEachIndexed { labelIdx, labelText ->
                     val currentLabel by rememberUpdatedState(labelText)
-                    val isUsed = placements.values.any { it.equals(labelText, ignoreCase = true) }
+                    val normLbl = DiagramExerciseLogic.normalizeLabel(labelText)
+                    val occurrenceIdx = seenChipCounts.getOrDefault(normLbl, 0)
+                    seenChipCounts[normLbl] = occurrenceIdx + 1
+                    val isUsed = occurrenceIdx < (placedCountsByNorm[normLbl] ?: 0)
                     val isSelected = selectedLabel == labelText
                     var chipRootOrigin by remember { mutableStateOf(Offset.Zero) }
 
@@ -639,11 +684,11 @@ fun InteractiveDiagramQuestionPlayer(
                             .onGloballyPositioned { coords ->
                                 chipRootOrigin = coords.positionInRoot()
                             }
-                            .pointerInput(labelText, isGuestMode) {
+                            .pointerInput(labelIdx, labelText) {
                                 detectDragGestures(
                                     onDragStart = { localOffset ->
-                                        if (isGuestMode) {
-                                            onGuestBlocked()
+                                        if (latestIsGuestMode) {
+                                            latestOnGuestBlocked()
                                         } else {
                                             draggingLabel = currentLabel
                                             val p = chipRootOrigin + localOffset
@@ -653,7 +698,7 @@ fun InteractiveDiagramQuestionPlayer(
                                     },
                                     onDrag = { change, dragAmount ->
                                         change.consume()
-                                        if (!isGuestMode && draggingLabel != null) {
+                                        if (!latestIsGuestMode && draggingLabel != null) {
                                             dragPointerInRoot += dragAmount
                                             updateHoveredZone(dragPointerInRoot)
                                         }
@@ -662,7 +707,7 @@ fun InteractiveDiagramQuestionPlayer(
                                         val active = draggingLabel
                                         val targetZoneId = hoveredZoneId
                                         if (active != null && targetZoneId != null) {
-                                            onAssignPlacement(targetZoneId, active)
+                                            latestOnAssignPlacement(targetZoneId, active)
                                             selectedLabel = null
                                             selectedZoneId = null
                                         }
@@ -676,12 +721,12 @@ fun InteractiveDiagramQuestionPlayer(
                                 )
                             }
                             .clickable {
-                                if (isGuestMode) {
-                                    onGuestBlocked()
+                                if (latestIsGuestMode) {
+                                    latestOnGuestBlocked()
                                 } else {
                                     val targetZ = selectedZoneId
                                     if (targetZ != null) {
-                                        onAssignPlacement(targetZ, labelText)
+                                        latestOnAssignPlacement(targetZ, labelText)
                                         selectedZoneId = null
                                         selectedLabel = null
                                     } else {
@@ -733,26 +778,35 @@ fun InteractiveDiagramQuestionPlayer(
         val activeDrag = draggingLabel
         if (activeDrag != null) {
             val localOffset = dragPointerInRoot - rootPosInWindow
-            Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = MaterialTheme.colorScheme.primary,
-                shadowElevation = 8.dp,
-                modifier = Modifier
-                    .offset {
-                        IntOffset(
-                            (localOffset.x - 60f).roundToInt(),
-                            (localOffset.y - 60f).roundToInt()
-                        )
+            val halfW = if (floatingChipSize.width > 0) floatingChipSize.width / 2f else 60f
+            val halfH = if (floatingChipSize.height > 0) floatingChipSize.height / 2f else 24f
+            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                Box(modifier = Modifier.matchParentSize(), contentAlignment = Alignment.TopStart) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.primary,
+                        shadowElevation = 8.dp,
+                        modifier = Modifier
+                            .onSizeChanged { floatingChipSize = it }
+                            .absoluteOffset {
+                                IntOffset(
+                                    (localOffset.x - halfW).roundToInt(),
+                                    (localOffset.y - halfH - 28f).roundToInt()
+                                )
+                            }
+                            .zIndex(10f)
+                    ) {
+                        CompositionLocalProvider(LocalLayoutDirection provides parentLayoutDirection) {
+                            Text(
+                                text = activeDrag,
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onPrimary,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                            )
+                        }
                     }
-                    .zIndex(10f)
-            ) {
-                Text(
-                    text = activeDrag,
-                    style = MaterialTheme.typography.labelMedium,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.onPrimary,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
-                )
+                }
             }
         }
     }
@@ -808,7 +862,7 @@ fun DiagramCorrectionPreview(
                         color = markerColor,
                         shadowElevation = 3.dp,
                         modifier = Modifier
-                            .offset { IntOffset(ox, oy) }
+                            .absoluteOffset { IntOffset(ox, oy) }
                             .size(26.dp)
                             .border(1.5.dp, Color.White, CircleShape)
                     ) {

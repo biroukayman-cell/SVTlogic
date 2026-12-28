@@ -161,7 +161,7 @@ class DiagramExerciseLogicTest {
     }
 
     @Test
-    fun `buildShuffledLabelBank is deterministic for a given seed and deduplicates labels`() {
+    fun `buildShuffledLabelBank is deterministic for a given seed and preserves duplicate labels`() {
         val zones = listOf(
             DiagramTargetZone(id = "z1", label = "ATP", x = 0.2f, y = 0.2f),
             DiagramTargetZone(id = "z2", label = "Mitochondrie", x = 0.5f, y = 0.5f),
@@ -173,7 +173,8 @@ class DiagramExerciseLogicTest {
         val second = DiagramExerciseLogic.buildShuffledLabelBank(zones, seed = "quiz1_0")
         assertEquals(first, second)
         assertEquals(setOf("ATP", "Mitochondrie", "Pyruvate"), first.toSet())
-        assertEquals(3, first.size)
+        assertEquals(4, first.size)
+        assertEquals(2, first.count { it == "ATP" })
     }
 
     @Test
@@ -314,5 +315,81 @@ class DiagramExerciseLogicTest {
         val legacyAnswerJson = """{"questionIndex":0,"selectedIndex":1,"isCorrect":true,"timeSpentSeconds":10}"""
         val decodedLegacyAnswer = SupabaseClientProvider.json.decodeFromString(QuestionAnswerRecord.serializer(), legacyAnswerJson)
         assertTrue(decodedLegacyAnswer.zonePlacements.isEmpty())
+    }
+
+    @Test
+    fun `labelsMatch handles NFD vs NFC accents, NBSP, extra spaces, curly apostrophes, and Arabic normalization`() {
+        val nfc = "Récepteur d'acétylcholine"
+        val nfd = "Re\u0301cepteur\u00A0 d\u2019ace\u0301tylcholine"
+        assertTrue(DiagramExerciseLogic.labelsMatch(nfc, nfd))
+
+        val arabicExpected = "الإستجابة المناعية"
+        val arabicPlaced = "\u200Fالاستجابة\u200B  المناعِيَّة\u200E"
+        assertTrue(DiagramExerciseLogic.labelsMatch(arabicExpected, arabicPlaced))
+
+        assertFalse(DiagramExerciseLogic.labelsMatch("Mitose", "Méiose"))
+    }
+
+    @Test
+    fun `assignLabelWithMove moves unique labels without duplicating and allows legitimate duplicates`() {
+        val uniqueZones = listOf(
+            DiagramTargetZone(id = "z1", label = "Noyau", x = 0.2f, y = 0.2f),
+            DiagramTargetZone(id = "z2", label = "Membrane", x = 0.8f, y = 0.8f)
+        )
+        val moved = DiagramExerciseLogic.assignLabelWithMove(
+            zones = uniqueZones,
+            currentPlacements = mapOf("z1" to "Noyau"),
+            targetZoneId = "z2",
+            label = "Noyau"
+        )
+        assertNull(moved["z1"])
+        assertEquals("Noyau", moved["z2"])
+
+        val dupZones = listOf(
+            DiagramTargetZone(id = "z1", label = "ATP", x = 0.2f, y = 0.2f),
+            DiagramTargetZone(id = "z2", label = "ATP", x = 0.8f, y = 0.8f)
+        )
+        val keptBoth = DiagramExerciseLogic.assignLabelWithMove(
+            zones = dupZones,
+            currentPlacements = mapOf("z1" to "ATP"),
+            targetZoneId = "z2",
+            label = "ATP"
+        )
+        assertEquals("ATP", keptBoth["z1"])
+        assertEquals("ATP", keptBoth["z2"])
+    }
+
+    @Test
+    fun `evaluateDiagramQuestion supports legacy index keys and isAnswerRecordCorrect overrides stale flags`() {
+        val q = QuizQuestion(
+            questionText = "Cellule",
+            questionType = QuizQuestion.QUESTION_TYPE_DIAGRAM,
+            diagramZones = listOf(
+                DiagramTargetZone(id = "z1", label = "Noyau", x = 0.2f, y = 0.2f),
+                DiagramTargetZone(id = "z2", label = "Cytoplasme", x = 0.8f, y = 0.8f)
+            )
+        )
+        val legacyEval = DiagramExerciseLogic.evaluateDiagramQuestion(
+            question = q,
+            placements = mapOf("0" to "Noyau", "1" to "Cytoplasme")
+        )
+        assertTrue(legacyEval.isFullyCorrect)
+
+        val staleRecord = QuestionAnswerRecord(
+            questionIndex = 0,
+            selectedIndex = -1,
+            isCorrect = false,
+            zonePlacements = mapOf("z1" to "noyau", "Z2" to "cytoplasme")
+        )
+        assertTrue(DiagramExerciseLogic.isAnswerRecordCorrect(q, staleRecord))
+
+        val (effectiveScore, effectiveMax) = DiagramExerciseLogic.resolveEffectiveScore(
+            questions = listOf(q),
+            answers = listOf(staleRecord),
+            fallbackScore = 0.0,
+            fallbackMaxScore = 2.0
+        )
+        assertEquals(2.0, effectiveScore, 0.001)
+        assertEquals(2.0, effectiveMax, 0.001)
     }
 }
